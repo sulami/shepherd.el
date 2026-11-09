@@ -357,24 +357,26 @@ shift where streamed output lands."
       (setf (omp-sessions-session-insert-position session) marker))
     marker))
 
-(defun omp-sessions--insert-transcript (session text &optional face)
+(defun omp-sessions--insert-transcript (session text &optional face inherit-fold)
   "Append TEXT to SESSION's transcript buffer, in FACE when given.
 Keeps point at the end when it was already there, so streaming output
 does not fight a reader who scrolled up.
 
-When the block currently receiving text is folded, the new text is made
-invisible as it arrives.  Folding a reasoning section while the agent is
-still thinking otherwise leaves the newly streamed text showing under a
-hidden prefix, which is exactly backwards."
+INHERIT-FOLD makes the text invisible when the section receiving it is
+folded.  Only streamed block text passes it: a prompt echo is inserted
+right after the previous section's body but before the next section
+opens, so inheriting there would hide the user's own question under the
+fold of the answer they just read."
   (let ((buffer (omp-sessions-session-buffer session)))
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
         (let* ((inhibit-read-only t)
                (at-end (= (point) (point-max)))
                (marker (omp-sessions--insert-position session buffer))
-               (section (omp-sessions--section-at (1- (marker-position marker))))
-               (folded (plist-get section :folded))
-               (start (marker-position marker)))
+               (start (marker-position marker))
+               (folded (and inherit-fold
+                            (plist-get (omp-sessions--section-at (1- start))
+                                       :folded))))
           (save-excursion
             (goto-char marker)
             (insert (if face (propertize text 'face face) text))
@@ -457,7 +459,7 @@ the whole reasoning or answer rather than a fragment of it."
                                 ('reasoning "Reasoning")
                                 ('answer "Response")
                                 (_ (capitalize (symbol-name kind))))))
-  (omp-sessions--insert-transcript session text))
+  (omp-sessions--insert-transcript session text nil t))
 
 (defun omp-sessions--apply-update (session update)
   "Fold UPDATE into SESSION's stream state."
@@ -605,9 +607,6 @@ needs keeping."
              (omp-sessions-session-status session) 'idle)
        (omp-sessions--store-config-options
         session (alist-get 'configOptions (alist-get 'result reply)))
-       ;; Record immediately, not only at turn boundaries: a session that
-       ;; is opened and never prompted should still be resumable.
-       (omp-sessions-record session)
        (omp-sessions--notify session)
        (when callback (funcall callback session)))))))
 
@@ -648,7 +647,10 @@ CALLBACK is called with the session when the turn ends."
              (omp-sessions-session-last-error session)
              (alist-get 'message (alist-get 'error reply))))
       (t
-       (setf (omp-sessions-session-status session) 'idle)))
+       (setf (omp-sessions-session-status session) 'idle
+             ;; The turn is over: nothing more streams into that section,
+             ;; so it must not capture the next prompt echo.
+             (omp-sessions-session-open-block session) nil)))
      (omp-sessions--notify session)
      (when callback (funcall callback session)))))
 
@@ -669,59 +671,142 @@ CALLBACK is called with the session when the turn ends."
 
 ;;; Persistence
 
-(defcustom omp-sessions-state-file
-  (expand-file-name "omp-sessions/sessions.eld" user-emacs-directory)
-  "File recording sessions started from Emacs.
-omp keeps the transcripts itself; this only remembers which sessions
-belong to which project and what they were called, so they can be
-reopened after a restart."
-  :type 'file)
+(defvar omp-sessions-list-timeout 5
+  "Seconds to wait for the agent's session list.
+The agent answers in well under a second in practice, so this only bounds
+a misbehaving binary and stays short enough to sit behind a completion
+prompt.")
 
-(defun omp-sessions--read-state ()
-  "Return the recorded sessions as a list of plists."
-  (if (file-readable-p omp-sessions-state-file)
-      (condition-case err
-          (with-temp-buffer
-            (insert-file-contents omp-sessions-state-file)
-            (read (current-buffer)))
-        (error
-         (message "omp-sessions: could not read state: %s" (cadr err))
-         nil))
-    nil))
+(defun omp-sessions-agent-sessions (&optional timeout)
+  "Ask the agent for every session it has stored, as a list of plists.
+Uses a throwaway `omp acp' process: the list lives in omp's own store, so
+asking it is the only way to see sessions started outside Emacs.  The
+exchange is synchronous, since the caller is a completion table and
+cannot wait on a callback.
 
-(defun omp-sessions--write-state (entries)
-  "Write ENTRIES, a list of session plists, to `omp-sessions-state-file'."
-  (make-directory (file-name-directory omp-sessions-state-file) t)
-  (with-temp-file omp-sessions-state-file
-    (let ((print-length nil) (print-level nil))
-      (insert ";; omp sessions, written by omp-sessions.el\n")
-      (pp entries (current-buffer)))))
+Both requests are written up front; omp handles them in order, so there
+is no need to wait for the initialize reply before asking for the list."
+  (let* ((timeout (or timeout omp-sessions-list-timeout))
+         (buffer (generate-new-buffer " *omp-sessions-list*"))
+         (result nil)
+         process)
+    (setq process
+          (make-process
+           :name "omp-sessions-list"
+           :buffer buffer
+           :command (append (list (omp-sessions-executable) "acp"
+                                  "--approval-mode" "always-ask")
+                            omp-sessions-extra-arguments)
+           :coding 'utf-8-unix
+           :noquery t
+           :connection-type 'pipe
+           :filter (lambda (_proc chunk)
+                     (setq result
+                           (omp-sessions--consume-list-chunk buffer chunk result)))))
+    (unwind-protect
+        (progn
+          (omp-sessions--send-to-process
+           process (list (cons 'jsonrpc "2.0") (cons 'id 1)
+                         (cons 'method "initialize")
+                         (cons 'params
+                               (list (cons 'protocolVersion omp-sessions--protocol-version)
+                                     (cons 'clientInfo
+                                           (list (cons 'name "omp-sessions")
+                                                 (cons 'version "0.1.0")))))))
+          (omp-sessions--send-to-process
+           process (list (cons 'jsonrpc "2.0") (cons 'id 2)
+                         (cons 'method "session/list") (cons 'params nil)))
+          (let ((deadline (+ (float-time) timeout)))
+            (while (and (null result) (< (float-time) deadline)
+                        (process-live-p process))
+              (accept-process-output process 0.05))))
+      (when (process-live-p process) (delete-process process))
+      (kill-buffer buffer))
+    result))
 
-(defun omp-sessions-record (session)
-  "Record SESSION so it can be resumed later.
-Keyed by session id, since that is what the agent needs to reload it."
-  (when-let* ((id (omp-sessions-session-id session)))
-    (let* ((state (omp-sessions--read-state))
-           (entry (list :id id
-                        :cwd (omp-sessions-session-cwd session)
-                        :title (omp-sessions-session-title session)
-                        :updated (float-time)))
-           (rest (cl-remove-if (lambda (e) (equal (plist-get e :id) id)) state)))
-      (omp-sessions--write-state (cons entry rest)))))
+(defun omp-sessions--consume-list-chunk (buffer chunk result)
+  "Parse CHUNK from BUFFER into RESULT, returning the new session list.
 
-(defun omp-sessions-forget (session)
-  "Drop SESSION from the recorded list."
-  (when-let* ((id (omp-sessions-session-id session)))
-    (omp-sessions--write-state
-     (cl-remove-if (lambda (e) (equal (plist-get e :id) id))
-                   (omp-sessions--read-state)))))
+Consume only text up to the last newline.  A `^.*$' walk also matches at
+`point-max', so it would treat an unterminated trailing line -- a reply
+split across reads, and a 50-session list is far over one read -- as a
+complete message and delete it, losing the reply entirely."
+  (with-current-buffer buffer
+    (let ((inhibit-read-only t))
+      (save-excursion
+        (goto-char (point-max))
+        (insert chunk))
+      (goto-char (point-min))
+      (let ((complete (save-excursion
+                        (goto-char (point-max))
+                        (when (search-backward "\n" nil t)
+                          (1+ (point))))))
+        (when complete
+          (while (< (point) complete)
+            (let ((line (buffer-substring-no-properties
+                         (point) (line-end-position))))
+              (forward-line 1)
+              (unless (string-empty-p (string-trim line))
+                (setq result (omp-sessions--collect-list-line line result)))))
+          (delete-region (point-min) complete))))
+    result))
 
-(defun omp-sessions-recorded ()
-  "Return recorded sessions, newest first."
-  (sort (copy-sequence (omp-sessions--read-state))
-        (lambda (a b)
-          (> (or (plist-get a :updated) 0)
-             (or (plist-get b :updated) 0)))))
+(defun omp-sessions--collect-list-line (line result)
+  "Return sessions parsed from LINE, or RESULT unchanged.
+Only the `session/list' reply carries a sessions array, so every other
+line is ignored."
+  (let ((message (condition-case nil
+                     (json-parse-string line :object-type 'alist
+                                             :null-object nil
+                                             :false-object nil)
+                   (error nil))))
+    (if-let* ((sessions (alist-get 'sessions (alist-get 'result message))))
+        ;; JSON arrays parse as vectors, so convert before walking.
+        (mapcar (lambda (entry)
+                  (list :id (alist-get 'sessionId entry)
+                        :cwd (alist-get 'cwd entry)
+                        :title ""
+                        :updated (omp-sessions--parse-timestamp
+                                  (alist-get 'updatedAt entry))
+                        :count (alist-get 'messageCount
+                                          (alist-get '_meta entry))))
+                (append sessions nil))
+      result)))
+
+(defun omp-sessions--parse-timestamp (stamp)
+  "Turn an ISO8601 STAMP into a float time, or 0 when unparsable."
+  (if (and stamp (stringp stamp))
+      (condition-case nil
+          (float-time (date-to-time stamp))
+        (error 0))
+    0))
+
+(defun omp-sessions--send-to-process (process object)
+  "Write OBJECT to PROCESS as one JSON line."
+  (when (process-live-p process)
+    (process-send-string process (concat (json-serialize object) "\n"))))
+
+(defvar omp-sessions--recorded-cache nil
+  "Cached session list, so one command spawns at most one agent process.
+Bound to nil by the command that needs the list.")
+
+(defun omp-sessions-recorded (&optional refresh)
+  "Return the agent's stored sessions, newest first.
+omp owns the transcripts and reports them over `session/list', so that is
+the only source: a second, Emacs-side record would drift, keep offering
+sessions deleted from omp's store, and overwrite the agent's timestamps.
+Pass REFRESH to bypass the cache."
+  (or (and (not refresh) omp-sessions--recorded-cache)
+      (setq omp-sessions--recorded-cache
+            (condition-case err
+                (sort (omp-sessions-agent-sessions)
+                      (lambda (a b)
+                        (> (or (plist-get a :updated) 0)
+                           (or (plist-get b :updated) 0))))
+              (error
+               (message "omp-sessions: could not list the agent's sessions: %s"
+                        (cadr err))
+               nil)))))
 
 (provide 'omp-sessions-core)
 ;;; omp-sessions-core.el ends here

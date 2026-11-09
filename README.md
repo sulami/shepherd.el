@@ -27,10 +27,10 @@ inferred from files on disk.
 - `M-x omp-sessions-switch-thinking` does the same for the thinking level.
 - `M-x omp-sessions-switch-mode` switches between `default`, which runs
   tools, and `plan`, which drafts a plan first.
-- `M-x omp-sessions-resume` reopens a session you started earlier, in its
-  project directory. Sessions are recorded in
-  `omp-sessions-state-file` as they are created, so they survive an Emacs
-  restart; the transcript itself stays in omp's own store.
+- `M-x omp-sessions-resume` reopens any session omp has stored, in its
+  project directory. The list comes from the agent's own `session/list`, so
+  it includes sessions started outside Emacs, and it refreshes each time the
+  command runs.
 
 In the sessions list: `RET` opens a transcript, `r` resumes a recorded
 session, `k` stops a session, `g` refreshes.  In a transcript: `RET`/`i`

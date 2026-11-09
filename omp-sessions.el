@@ -459,28 +459,23 @@ Returns the value string, completing over both the value and its label."
           (abbreviate-file-name (directory-file-name (plist-get entry :cwd)))))
 
 ;;;###autoload
-(defun omp-sessions-resume (entry)
-  "Resume the recorded session ENTRY in its project directory."
-  (interactive
-   (let ((recorded (omp-sessions-recorded)))
-     (unless recorded (user-error "No recorded sessions; start one with M-x omp-sessions-new"))
-     (list (nth (cl-position (completing-read
-                              "Resume omp session: "
-                              (mapcar #'omp-sessions--describe-entry recorded)
-                              nil t)
-                             (mapcar #'omp-sessions--describe-entry recorded)
-                             :test #'equal)
-                recorded))))
-  (let ((session (omp-sessions-start (plist-get entry :cwd) nil (plist-get entry :id))))
-    (message "Resuming omp session in %s…" (plist-get entry :cwd))
-    (omp-sessions--open-transcript session)))
-
-(defun omp-sessions--record-on-ready (session)
-  "Record SESSION once it has an id, so it can be resumed later."
-  (when (omp-sessions-session-id session)
-    (omp-sessions-record session)))
-
-(add-hook 'omp-sessions-turn-hook #'omp-sessions--record-on-ready)
+(defun omp-sessions-resume ()
+  "Resume a session stored by the agent, in its project directory.
+The list comes from `session/list', so it includes sessions started
+outside Emacs."
+  (interactive)
+  (let* ((recorded (omp-sessions-recorded t))
+         (entries (mapcar #'omp-sessions--describe-entry recorded))
+         (entry (and entries
+                     (nth (cl-position (completing-read "Resume omp session: "
+                                                        entries nil t)
+                                       entries :test #'equal)
+                          recorded))))
+    (unless entry
+      (user-error "No sessions stored by the agent"))
+    (let ((session (omp-sessions-start (plist-get entry :cwd) nil (plist-get entry :id))))
+      (message "Resuming omp session in %s…" (plist-get entry :cwd))
+      (omp-sessions--open-transcript session))))
 
 (provide 'omp-sessions)
 ;;; omp-sessions.el ends here
