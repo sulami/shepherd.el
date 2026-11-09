@@ -281,7 +281,8 @@ tool status change and a finished stream all take the same path."
             (pcase kind
               ('prompt
                (setq body-start (point))
-               (shepherd--insert-prompt text))
+               (shepherd--insert-prompt
+                text (eq (shepherd-block-extra block) 'queued)))
               ('notice
                (setq body-start (point))
                (insert (propertize (concat "— " (string-trim text) " —\n")
@@ -298,8 +299,8 @@ tool status change and a finished stream all take the same path."
             (shepherd--apply-fold block)
             (when at-end (goto-char (point-max))))))))
 
-(defun shepherd--insert-prompt (text)
-  "Insert TEXT as a prompt row.
+(defun shepherd--insert-prompt (text &optional queued)
+  "Insert TEXT as a prompt row, marked as QUEUED when it has not been sent.
 The accent edge is a character so that it survives copying the text out and
 so that a terminal-width window does not need a stretch glyph to draw it."
   (let ((start (point))
@@ -307,6 +308,7 @@ so that a terminal-width window does not need a stretch glyph to draw it."
     (dolist (line lines)
       (insert (propertize "▏ " 'face 'shepherd-prompt-edge)
               (propertize line 'face 'shepherd-prompt)
+              (if queued (propertize "   [queued]" 'face 'shadow) "")
               "\n"))
     (put-text-property start (point) 'shepherd-prompt-line t)))
 
@@ -387,19 +389,22 @@ fontify the wrong row."
            (shepherd-view-block-finished session block)))))
 
 (defun shepherd-view-block-finished (session block)
-  "Finalise BLOCK: fontify its body and decide its initial fold.
+  "Finalise BLOCK: render its body as markdown, and decide its first fold.
 Runs when the block stopped growing -- on the idle timer during a turn, and
-at the end of the turn -- because both of those are gone by the time a chunk
-arrives, and parsing half a code fence or half a word produces garbage that
-would then be baked into the view.
+when the block closes -- because parsing half a code fence or half a word
+produces garbage that would then be baked into the view.
 
-The first fold decision happens exactly once per block: a reader who
-unfolds a long tool output must not have it folded again by the next turn."
-  (when (and block (not (shepherd-block-settled block)))
-    (setf (shepherd-block-settled block) t)
-    (when (and (eq (shepherd-block-kind block) 'tool)
-               (shepherd--tool-folded-p block))
-      (setf (shepherd-block-folded block) t))
+The render always happens; SETTLED gates only the fold decision, which must
+happen exactly once so a reader who unfolded a long tool output does not
+have it folded again.  Gating the render on it would ship every answer
+half-rendered: the idle timer fires mid-turn, chunks keep arriving, and the
+end-of-turn call would then skip the parser."
+  (when block
+    (unless (shepherd-block-settled block)
+      (setf (shepherd-block-settled block) t)
+      (when (and (eq (shepherd-block-kind block) 'tool)
+                 (shepherd--tool-folded-p block))
+        (setf (shepherd-block-folded block) t)))
     (shepherd-view-refresh session block)))
 
 ;;;; Fold state

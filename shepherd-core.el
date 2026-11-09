@@ -465,6 +465,7 @@ and reporting that as a crash would be a lie the user cannot dismiss."
 (declare-function shepherd-view-block-appended "shepherd-transcript" (session block))
 (declare-function shepherd-view-block-finished "shepherd-transcript" (session block))
 (declare-function shepherd-view-refresh "shepherd-transcript" (session &optional block))
+(declare-function shepherd-view-rebuild "shepherd-transcript" (session))
 (declare-function shepherd-insert-plan "shepherd-plan" (&optional session))
 
 (defun shepherd-block-text (block)
@@ -501,7 +502,11 @@ Returns the closed block, or nil when there was nothing open."
 TITLE is the heading; EXTRA is kind-specific data.  Whatever was still
 receiving text is closed first: a tool call ends the answer above it, and
 the answer after it starts a fresh block rather than continuing under a
-heading that no longer describes it."
+heading that no longer describes it.
+
+The block is not rendered here.  It has no text yet, and rendering it empty
+and again once the caller fills it in would draw every prompt and notice
+twice; callers render after their text is in place."
   (let* ((previous (shepherd--close-block session))
          (block (shepherd-block--create
                  :id (cl-incf (shepherd-session-next-block-id session))
@@ -512,7 +517,6 @@ heading that no longer describes it."
     (when previous
       (shepherd-view-block-finished session previous))
     (push block (shepherd-session-blocks session))
-    (shepherd-view-block-added session block)
     block))
 
 (defun shepherd--append-text (session kind text)
@@ -521,8 +525,10 @@ An empty chunk opens nothing: the agent sends them (an empty thought before
 a tool call is common), and a block created for one renders as a heading
 with no body."
   (unless (string-empty-p text)
-    (let ((block (car (shepherd-session-blocks session))))
-      (unless (and block (shepherd-block-open block) (eq (shepherd-block-kind block) kind))
+    (let* ((block (car (shepherd-session-blocks session)))
+           (fresh (not (and block (shepherd-block-open block)
+                            (eq (shepherd-block-kind block) kind)))))
+      (when fresh
         (setq block (shepherd--start-block
                      session kind
                      (pcase kind
@@ -536,7 +542,11 @@ with no body."
         (when (eq kind 'reasoning)
           (setf (shepherd-block-folded block) t)))
       (shepherd--apply-text block text)
-      (shepherd-view-block-appended session block)
+      ;; A new block has to be drawn; an existing one only grows, which the
+      ;; append path handles without re-rendering.
+      (if fresh
+          (shepherd-view-block-added session block)
+        (shepherd-view-block-appended session block))
       block)))
 
 (defun shepherd--add-notice (session text)
@@ -555,15 +565,22 @@ prefix rather than letting one result swamp the buffer."
     (concat (substring text 0 limit)
             (format "\n… %d more characters" (- (length text) limit)))))
 
-(defun shepherd--start-prompt-block (session text)
+(defun shepherd--start-prompt-block (session text &optional queued)
   "Record TEXT as a prompt in SESSION's transcript.
-Used both for a live prompt and for a replayed one, so the transcript
-reads the same either way."
+Used for a live prompt, a queued one and a replayed one, so the transcript
+reads the same either way.  QUEUED marks a prompt that has not gone out;
+it is set before the row is drawn, because the row shows the marker."
   (let ((block (shepherd--start-block session 'prompt nil)))
     (shepherd--apply-text block text)
+    (when queued (setf (shepherd-block-extra block) 'queued))
     (shepherd-view-block-added session block)
     block))
 
+
+(defconst shepherd-tool-output-limit 4000
+  "Characters of a tool call's output kept in the transcript.
+Tool output is unbounded on the wire: one `find /` or a failing build can
+carry megabytes, and the transcript is a log, not a viewer.")
 
 (defun shepherd--tool-display (blocks)
   "Return (OUTPUT . DIFFS) for a tool call's content BLOCKS.
@@ -631,7 +648,11 @@ newline), so the echo is dropped and identical results collapse."
       (let* ((tool-id (alist-get 'toolCallId update))
              (title (or (alist-get 'title update) "tool"))
              (block (shepherd--start-block session 'tool title tool-id)))
-        (setf (shepherd-block-extra block) tool-id
+        ;; A plist from the start: this slot also carries the call's kind and
+        ;; its latest diff, and assigning the bare id here first made
+        ;; `plist-get' run on a string.
+        (setf (shepherd-block-extra block)
+              (list :tool-id tool-id :kind (alist-get 'kind update))
               (shepherd-block-status block) (alist-get 'status update))
         (when tool-id
           (puthash tool-id block (shepherd-session-tool-blocks session)))
@@ -642,8 +663,7 @@ newline), so the echo is dropped and identical results collapse."
             (when path
               (cl-pushnew path (shepherd-session-locations session)
                           :test #'equal))))
-        (setf (shepherd-block-extra block)
-              (list :tool-id tool-id :kind (alist-get 'kind update)))))
+        (shepherd-view-block-added session block)))
 
      ((equal kind "tool_call_update")
       ;; ACP sends one of these per progress frame, each repeating the whole
@@ -668,7 +688,9 @@ newline), so the echo is dropped and identical results collapse."
                                        :test #'equal)))))
             (when diffs
               (setf (plist-get (shepherd-block-extra block) :diff) (car diffs)))
-            (shepherd--replace-block-text block (or output ""))
+            (shepherd--replace-block-text
+             block (shepherd--truncate-text (or output "")
+                                            shepherd-tool-output-limit))
             (setf (shepherd-block-status block) (alist-get 'status update))
             (shepherd-view-refresh session)))))
      ((equal kind "plan")
@@ -817,8 +839,11 @@ it, so this is the only way to change it.  The conversation is picked up
 again with `session/resume', which keeps it without replaying it into the
 transcript that is already on screen.
 
-The new process is created before the old one is deleted, so a failed
-restart leaves SESSION usable rather than dead."
+The new process is created before the old one is deleted, so a failure to
+spawn leaves the running process in place.  Once spawned it replaces the
+slot immediately, which is what stops the old process's death from being
+reported as a crash; a failed handshake after that point surfaces as an
+error status on the session rather than as a dead transcript."
   (unless (eq (shepherd-session-status session) 'idle)
     (user-error "Cannot change approval mode while the session is busy"))
   (unless (memq approval '(always-ask always-ask-cached write yolo))
@@ -828,17 +853,19 @@ restart leaves SESSION usable rather than dead."
          ;; process's own buffer in this slot; killing the slot afterwards
          ;; would delete the fresh process's output buffer.
          (old-buffer (shepherd-session-proc-buffer session))
-         (session-id (shepherd-session-id session))
-         (process (shepherd--spawn-process session)))
-    ;; Replace the slot first: the sentinel ignores events from a process
-    ;; that is no longer SESSION's, and it fires synchronously here.
-    (setf (shepherd-session-process session) process
-          ;; A clean handshake: nothing from the old process is pending, and
-          ;; nothing from it will answer.
+         (session-id (shepherd-session-id session)))
+    ;; Set before spawning: `shepherd--spawn-process' reads this slot for its
+    ;; `--approval-mode' argument, so spawning first launched omp with the old
+    ;; mode while the mode line already claimed the new one.
+    (setf (shepherd-session-approval session) approval
           (shepherd-session-pending session) (make-hash-table :test #'eq)
           (shepherd-session-tool-blocks session) (make-hash-table :test #'equal)
-          (shepherd-session-status session) 'starting
-          (shepherd-session-approval session) approval)
+          (shepherd-session-status session) 'starting)
+    (let ((process (shepherd--spawn-process session)))
+      ;; Replace the slot before the old process dies: the sentinel ignores
+      ;; events from a process that is no longer SESSION's, and it fires
+      ;; synchronously when the old one is deleted.
+      (setf (shepherd-session-process session) process))
     (when (process-live-p old) (delete-process old))
     (when (buffer-live-p old-buffer) (kill-buffer old-buffer))
     (shepherd--add-notice session (format "approval mode: %s" approval))
@@ -919,8 +946,7 @@ queued prompt back."
        session (format "replaced a queued prompt: %s"
                        (shepherd-session-queued-steer session))))
     (setf (shepherd-session-queued-steer session) text)
-    (let ((block (shepherd--start-prompt-block session text)))
-      (setf (shepherd-block-extra block) 'queued))
+    (shepherd--start-prompt-block session text t)
     (shepherd--notify session)
     session)))
 
@@ -952,7 +978,9 @@ transcript that is otherwise a log of what happened would claim it did."
                               (eq (shepherd-block-extra block) 'queued))
                             (shepherd-session-blocks session))))
     (setf (shepherd-session-blocks session) blocks)
-    (shepherd-view-refresh session)))
+    ;; A rebuild, not a refresh: removing a block from the model leaves its
+    ;; text in the buffer, and `shepherd-view-refresh' only redraws one block.
+    (shepherd-view-rebuild session)))
 
 (defun shepherd--flush-queued (session)
   "Send SESSION's queued prompt, if the session is ready for it.
@@ -963,9 +991,15 @@ block instead of echoing the text a second time."
              (shepherd-session-id session))
     (let ((text (shepherd-session-queued-steer session)))
       (setf (shepherd-session-queued-steer session) nil)
-      (dolist (block (shepherd-session-blocks session))
-        (when (eq (shepherd-block-extra block) 'queued)
-          (setf (shepherd-block-extra block) nil)))
+      ;; Clearing the marker has to be drawn, or the row keeps saying
+      ;; [queued] for a prompt that has already gone out.
+      (let (sent)
+        (dolist (block (shepherd-session-blocks session))
+          (when (eq (shepherd-block-extra block) 'queued)
+            (setf (shepherd-block-extra block) nil)
+            (push block sent)))
+        (dolist (block (nreverse sent))
+          (shepherd-view-refresh session block)))
       (shepherd--send-prompt-now session text nil t))))
 
 (defun shepherd--send-prompt-now (session text &optional callback no-echo)
@@ -1168,11 +1202,53 @@ Does nothing when the user named the session, which outranks the agent."
     (unless (shepherd-session-user-titled session)
       (setf (shepherd-session-title session) title))))
 
-(defvar shepherd--renamed (make-hash-table :test #'equal)
-  "Session id -> a name the user gave it in this Emacs.
+(defcustom shepherd-names-file
+  (expand-file-name "shepherd-names.el" user-emacs-directory)
+  "File where session names given here are saved.
 omp's store is the agent's, and rewriting its transcript to rename a
-conversation is not something a client should do; a name given here
-therefore lives here and is applied on top of the stored one.")
+conversation is not something a client should do, so a name given here is
+kept here.  It has to outlive Emacs: a name that vanishes at exit puts the
+session back among the unnamed ones, which is the whole problem names are
+for."
+  :type 'file)
+
+(defvar shepherd--renamed (make-hash-table :test #'equal)
+  "Session id -> a name the user gave it.
+Loaded from `shepherd-names-file' and written back on every change.")
+
+(defun shepherd--load-names ()
+  "Read saved session names into `shepherd--renamed'."
+  (when (file-readable-p shepherd-names-file)
+    (condition-case err
+        (with-temp-buffer
+          (insert-file-contents shepherd-names-file)
+          (dolist (pair (read (current-buffer)))
+            (when (and (consp pair) (stringp (car pair)) (stringp (cdr pair)))
+              (puthash (car pair) (cdr pair) shepherd--renamed))))
+      (error
+       ;; A damaged file costs the names, not the client; saying so once is
+       ;; better than signalling from `require'.
+       (display-warning 'shepherd
+                        (format "Could not read %s: %s"
+                                shepherd-names-file (cadr err))
+                        :warning)))))
+
+(defun shepherd--save-names ()
+  "Write `shepherd--renamed' to `shepherd-names-file'."
+  (condition-case err
+      (with-temp-file shepherd-names-file
+        (let (pairs)
+          (maphash (lambda (id name) (push (cons id name) pairs)) shepherd--renamed)
+          (prin1 (seq-sort (lambda (a b) (string< (car a) (car b))) pairs)
+                 (current-buffer))
+          (insert "\n")))
+    (error
+     (display-warning 'shepherd
+                      (format "Could not save %s: %s"
+                              shepherd-names-file (cadr err))
+                      :warning))))
+
+(shepherd--load-names)
 
 (defun shepherd-rename-session (session name)
   "Name SESSION NAME, which outranks the agent's automatic title."
@@ -1185,13 +1261,14 @@ therefore lives here and is applied on top of the stored one.")
       ;; Clearing the name returns the session to the agent's own title.
       (progn
         (setf (shepherd-session-user-titled session) nil)
-        (puthash (shepherd-session-id session) nil shepherd--renamed)
+        (remhash (shepherd-session-id session) shepherd--renamed)
         (setf (shepherd-session-title session) nil)
         (shepherd--apply-stored-title session (shepherd-session-id session)))
     (let ((trimmed (string-trim name)))
       (setf (shepherd-session-title session) trimmed
             (shepherd-session-user-titled session) t)
       (puthash (shepherd-session-id session) trimmed shepherd--renamed)))
+  (shepherd--save-names)
   (shepherd--notify session)
   (shepherd-session-title session))
 

@@ -31,7 +31,8 @@
 (require 'shepherd-core)
 
 (declare-function shepherd--current-session "shepherd" ())
-(declare-function shepherd-view-refresh "shepherd" (session))
+(declare-function shepherd-view-refresh "shepherd-transcript" (session &optional block))
+(declare-function shepherd-view-rebuild "shepherd-transcript" (session))
 
 
 (defgroup shepherd nil
@@ -103,7 +104,7 @@ stale one would lie."
       (when block
         (setf (shepherd-session-blocks session)
               (delq block (shepherd-session-blocks session)))
-        (shepherd-view-refresh session)))
+        (shepherd-view-rebuild session)))
      (t
       (let ((text (concat (shepherd-plan-summary session) "\n"
                           (mapconcat (lambda (entry)

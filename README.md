@@ -101,7 +101,8 @@ A session with no name is a session you cannot find again, and omp's
 `session/list` reply carries no title: only ids, directories and
 timestamps.  Names are resolved in three steps, in order:
 
-1. a name given with `shepherd-rename-session` (kept in this Emacs),
+1. a name given with `shepherd-rename-session`, saved to
+   `shepherd-names-file` so it survives Emacs exiting,
 2. the `title` record omp writes at the head of the session's jsonl,
 3. the first thing you asked in that session.
 
@@ -133,6 +134,7 @@ without sending a request, so a client cannot approve them.
 (setq shepherd-permission-action 'approve)              ; answer yes automatically
 (setq shepherd-extra-arguments '("--model" "@tiny"))      ; appended after `acp'
 (setq shepherd-sessions-root "~/.omp/agent/sessions")   ; where titles and costs are read
+(setq shepherd-names-file "~/.emacs.d/shepherd-names.el") ; names given here
 ```
 
 Extra arguments go **after** `acp`, which is where the subcommand parses
