@@ -130,17 +130,20 @@ which is what keeps a long turn readable."
 (declare-function evil-make-intercept-map "evil-core" (keymap &optional state))
 
 (with-eval-after-load 'evil
-  ;; Normal state, plus an intercept map.  Emacs state -- what this used to
-  ;; force -- has no evil maps at all, so a `SPC' leader
+  ;; Normal state, not Emacs state.  Emacs state -- what this used to force
+  ;; -- has no evil maps at all, so a `SPC' leader
   ;; (`general-create-definer :states '(normal visual)') was dead in every
   ;; transcript and movement did not work.
   ;;
-  ;; Normal state alone is not enough, because evil's state map outranks a
-  ;; local map: without intercepting, `TAB' resolves to
-  ;; `evil-jump-forward' and never reaches this mode's fold command.  An
-  ;; intercept map gives the map priority for the keys it actually binds --
-  ;; `C-c ...`, `TAB', `S-TAB' -- and leaves every other key to evil, so
-  ;; movement, operators and the leader are untouched.
+  ;; Normal state alone is not enough: evil's state map outranks the local
+  ;; map, so `TAB' resolves to `evil-jump-forward' and never reaches this
+  ;; mode's fold command.  An intercept map gives priority only to the keys
+  ;; this map actually binds -- `C-c ...`, `TAB`, `S-TAB` -- and leaves
+  ;; everything else, including evil's `g' prefix, to evil.  Measured with
+  ;; and without: `gg', `gd', `ge', `?`, `h', `u' and `C-r' resolve
+  ;; identically, so the intercept map takes nothing away.  (The auxiliary
+  ;; keymap does not work for this: evil only activates auxiliary maps whose
+  ;; keymap maps to a known mode, which a major mode's map does not.)
   (evil-set-initial-state 'shepherd-mode 'normal)
   (evil-make-intercept-map shepherd-mode-map 'normal))
 
@@ -483,7 +486,8 @@ expect."
 
 (with-eval-after-load 'evil
   ;; Same arrangement as `shepherd-mode': normal state for the leader and
-  ;; movement, an intercept map so this buffer's `RET' wins over `evil-ret'.
+  ;; movement, and an intercept map so this buffer's `RET' wins over
+  ;; `evil-ret' without disturbing anything else.
   (evil-set-initial-state 'shepherd-list-mode 'normal)
   (evil-make-intercept-map shepherd-list-mode-map 'normal))
 
