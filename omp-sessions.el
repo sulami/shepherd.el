@@ -77,7 +77,7 @@
   "q"   #'quit-window)
 
 (defun omp-sessions--section-bounds (pos)
-  "Return (START . END) covering the transcript section containing POS.
+  "Return (START . END) covering the transcript section containing POS, or nil.
 Sections are recorded at creation time rather than derived from a text
 property: a `next-single-property-change' walk stops at the end of the
 heading's own text, not at the next heading, so property ranges cannot
@@ -85,16 +85,19 @@ describe a section body that is still being appended to.
 
 Sections are registered newest-first, so the *first* entry whose start is
 at or before POS is the innermost one containing it; taking the last such
-entry would return the top of the transcript instead."
-  (let* ((buffer (current-buffer))
-         (sections (and (boundp 'omp-sessions--sections) omp-sessions--sections))
-         (match (cl-find-if (lambda (section)
-                              (and (eq (plist-get section :buffer) buffer)
-                                   (<= (plist-get section :start) pos)))
-                            sections)))
-    (if match
-        (cons (plist-get match :start) (plist-get match :end))
-      (cons (point-min) (point-max)))))
+entry would return the top of the transcript instead.
+
+Returns nil when POS falls outside every section, for instance in the
+prompt echo above the first one; callers must treat that as \"nothing to
+fold\" rather than defaulting to the whole buffer."
+  (let ((buffer (current-buffer)))
+    (when-let* ((section (cl-find-if
+                          (lambda (candidate)
+                            (and (eq (plist-get candidate :buffer) buffer)
+                                 (<= (plist-get candidate :start) pos)))
+                          (and (boundp 'omp-sessions--sections)
+                               omp-sessions--sections))))
+      (cons (plist-get section :start) (plist-get section :end)))))
 
 (defun omp-sessions-toggle-fold (&optional pos)
   "Fold or unfold the section at POS, defaulting to point.
@@ -102,23 +105,30 @@ Uses `invisible' text properties rather than `outline-mode': a process
 filter appends the transcript, and text properties travel with the text
 they were put on, whereas overlays would have to be moved on every chunk."
   (interactive)
-  (let* ((pos (or pos (point)))
-         (bounds (omp-sessions--section-bounds pos))
-         (start (car bounds))
-         (end (cdr bounds))
-         (body-start (save-excursion
-                       (goto-char start)
-                       (line-beginning-position 2))))
-    (when (< body-start end)
-      (let ((inhibit-read-only t)
-            (folded (get-text-property body-start 'invisible)))
-        (save-excursion
-          (remove-text-properties body-start end '(invisible nil))
-          (unless folded
-            (put-text-property body-start end 'invisible 'omp-sessions-fold))
-          (remove-text-properties start (line-end-position) '(face nil))
-          (add-face-text-property start (line-end-position)
-                                  (if folded 'default 'bold) nil))))))
+  (let ((pos (or pos (point))))
+    (when-let* ((bounds (omp-sessions--section-bounds pos))
+                (start (car bounds))
+                (end (cdr bounds)))
+      ;; Both positions have to be computed from START: `line-end-position'
+      ;; reads the current point, and folding is usually invoked from inside
+      ;; a body, which would otherwise bold everything between the heading
+      ;; and the caller's line.
+      (let ((body-start (save-excursion
+                          (goto-char start)
+                          (line-beginning-position 2)))
+            (heading-end (save-excursion
+                           (goto-char start)
+                           (line-end-position))))
+        (when (< body-start end)
+          (let ((inhibit-read-only t)
+                (folded (get-text-property body-start 'invisible)))
+            (save-excursion
+              (remove-text-properties body-start end '(invisible nil))
+              (unless folded
+                (put-text-property body-start end 'invisible 'omp-sessions-fold))
+              (remove-text-properties start heading-end '(face nil))
+              (unless folded
+                (add-face-text-property start heading-end 'bold nil)))))))))
 
 (defun omp-sessions-toggle-all-folds ()
   "Fold or unfold every section in the transcript."
