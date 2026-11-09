@@ -40,17 +40,24 @@ inferred from files on disk.
   the only way; the conversation is picked up with `session/resume` and
   nothing is replayed.
 
-In the sessions list: `RET` opens a transcript, `s` switches over
-everything live or stored, `r` resumes a stored session, `R` renames,
-`a` changes the approval mode, `k` stops a session, `g` refreshes.
+Both modes are in evil's normal state, and every command is on a `C-c`
+prefix so that movement, operators and a `SPC` leader behave exactly as they
+do everywhere else.  The only exceptions are keys evil leaves free:
+in the transcript `TAB` folds and `S-TAB` folds everything; in the list
+`RET` opens the session at point.
 
-In a transcript: `RET`/`i` sends a prompt (typing `/` on its own completes
-the agent's slash commands), `m` switches the model, `t` the thinking
-level, `M` the agent mode, `a` the approval mode, `r` renames, `d` opens
-the agent's edit diff, `D` the repo's own diff, `o` visits the file the
-turn touched, `C-c s` takes back a queued prompt, `C-c n`/`C-c b` jump
-between prompts, `TAB` folds the block at point, `S-TAB` folds or unfolds
-all of them, `l` shows the session list, `q` buries the transcript.
+In the sessions list: `RET` opens, `C-c s` switches over everything live or
+stored, `C-c r` resumes a stored session, `C-c R` renames, `C-c a` changes
+the approval mode, `C-c k` stops a session, `C-c g` refreshes.
+
+In a transcript: `C-c C-c` sends a prompt (typing `/` on its own completes
+the agent's slash commands), `C-c m` switches the model, `C-c t` the
+thinking level, `C-c M` the agent mode, `C-c a` the approval mode, `C-c r`
+renames, `C-c d` opens the agent's edit diff, `C-c D` the repo's own diff,
+`C-c o` visits the file the turn touched, `C-c s` takes back a queued
+prompt, `C-c n`/`C-c b` jump between prompts, `TAB` folds the block at
+point, `S-TAB` folds or unfolds all of them, `C-c l` shows the session
+list, `C-c g` refreshes it, `C-c q` buries the transcript.
 
 A prompt sent while a turn is running is queued, not sent: ACP has no
 steering, and a second `session/prompt` mid-turn makes omp cancel the
@@ -92,8 +99,9 @@ those, and leuven paints `font-lock-doc-face` green.
 The mode line shows turn state, the session's title, agent mode, model,
 thinking level, approval mode, a live timer and the session's cost.
 
-Both modes use evil's Emacs state, so a global `evil-mode` does not
-shadow those keys.
+The transcript is read-only, so evil's editing commands (`i`, `d`, `o`) do
+nothing there -- `special-mode` maps them to `ignore` -- which is intended:
+it is a log, and prompts go through `C-c C-c`.
 
 ## Titles
 

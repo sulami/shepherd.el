@@ -78,27 +78,34 @@ will interrupt."
 ;;;; Transcript mode
 
 (defvar-keymap shepherd-mode-map
-  :doc "Keymap for `shepherd-mode'."
-  "RET" #'shepherd-send
-  "i"   #'shepherd-send
+  :doc "Keymap for `shepherd-mode'.
+
+Every command lives under the `C-c' prefix, and nothing else is bound.
+That is deliberate: the transcript sits in evil's normal state so movement,
+operators and a `SPC' leader keep working, and a command on a bare letter
+would take that letter away from evil for as long as the buffer is focused.
+`RET' stays free for the same reason -- sending is `C-c C-c'.
+
+`TAB' is the one exception, because folding is what a transcript is for and
+`TAB' is not an evil normal-state key."
   "C-c C-c" #'shepherd-send
-  "m"   #'shepherd-switch-model
-  "t"   #'shepherd-switch-thinking
-  "M"   #'shepherd-switch-mode
-  "a"   #'shepherd-switch-approval
-  "r"   #'shepherd-rename-session
-  "d"   #'shepherd-diff-at-point
-  "D"   #'shepherd-show-repo-diff
-  "o"   #'shepherd-visit-location
-  "C-c s" #'shepherd-steer-edit
-  "C-c p" #'shepherd-insert-plan
-  "C-c n" #'shepherd-next-prompt
-  "C-c b" #'shepherd-previous-prompt
-  "TAB" #'shepherd-toggle-fold
-  "S-TAB" #'shepherd-toggle-all-folds
-  "l"   #'shepherd-list
-  "g"   #'shepherd-refresh-list
-  "q"   #'quit-window)
+  "C-c m"   #'shepherd-switch-model
+  "C-c t"   #'shepherd-switch-thinking
+  "C-c M"   #'shepherd-switch-mode
+  "C-c a"   #'shepherd-switch-approval
+  "C-c r"   #'shepherd-rename-session
+  "C-c d"   #'shepherd-diff-at-point
+  "C-c D"   #'shepherd-show-repo-diff
+  "C-c o"   #'shepherd-visit-location
+  "C-c s"   #'shepherd-steer-edit
+  "C-c p"   #'shepherd-insert-plan
+  "C-c n"   #'shepherd-next-prompt
+  "C-c b"   #'shepherd-previous-prompt
+  "C-c l"   #'shepherd-list
+  "C-c g"   #'shepherd-refresh-list
+  "C-c q"   #'quit-window
+  "TAB"     #'shepherd-toggle-fold
+  "S-TAB"   #'shepherd-toggle-all-folds)
 
 (define-derived-mode shepherd-mode special-mode "shepherd"
   "Major mode for a shepherd session transcript.
@@ -120,13 +127,22 @@ which is what keeps a long turn readable."
   (setq-local buffer-invisibility-spec '((shepherd-fold . t))))
 
 (declare-function evil-set-initial-state "evil-core" (mode state))
+(declare-function evil-make-intercept-map "evil-core" (keymap &optional state))
 
 (with-eval-after-load 'evil
-  ;; `special-mode' lands in normal state under a global `evil-mode', which
-  ;; rebinds RET and `i' to `evil-ret'/`evil-insert', so the transcript's
-  ;; own keys never fire.  Keep the mode in Emacs state; it is a read-only
-  ;; log rather than an editing buffer.
-  (evil-set-initial-state 'shepherd-mode 'emacs))
+  ;; Normal state, plus an intercept map.  Emacs state -- what this used to
+  ;; force -- has no evil maps at all, so a `SPC' leader
+  ;; (`general-create-definer :states '(normal visual)') was dead in every
+  ;; transcript and movement did not work.
+  ;;
+  ;; Normal state alone is not enough, because evil's state map outranks a
+  ;; local map: without intercepting, `TAB' resolves to
+  ;; `evil-jump-forward' and never reaches this mode's fold command.  An
+  ;; intercept map gives the map priority for the keys it actually binds --
+  ;; `C-c ...`, `TAB', `S-TAB' -- and leaves every other key to evil, so
+  ;; movement, operators and the leader are untouched.
+  (evil-set-initial-state 'shepherd-mode 'normal)
+  (evil-make-intercept-map shepherd-mode-map 'normal))
 
 (defun shepherd--transcript-buffer-name (session)
   "Return the base buffer name for SESSION's transcript.
@@ -295,11 +311,6 @@ relying on `project-current' to route through it."
                 (equal (shepherd-session-id session) session-id))
               shepherd--sessions))
 
-(defun shepherd--recorded-alive-p (entry)
-  "Non-nil when recorded session ENTRY has a live process in this Emacs."
-  (when-let* ((session (shepherd-live-session-for (plist-get entry :id))))
-    (process-live-p (shepherd-session-process session))))
-
 ;;;###autoload
 (defun shepherd-new (&optional directory)
   "Start an omp session in DIRECTORY, defaulting to the project root."
@@ -320,6 +331,19 @@ relying on `project-current' to route through it."
     (shepherd-send-prompt session prompt)
     (shepherd-transcript-open session)))
 
+(defun shepherd--switch-label (name directory id)
+  "Return a completion label for NAME in DIRECTORY, qualified by ID.
+The id is always appended: two chats in one directory routinely share a
+title -- the same first prompt asked twice, or a session resumed and asked
+the same thing again -- and a label is the only thing the switcher resolves
+a choice back to, so a repeat would make one of them unreachable.  An
+8-character id is enough to tell them apart and is the same prefix
+`session/list' displays."
+  (format "%s  %s  %s"
+          (truncate-string-to-width name 44 nil nil "…")
+          (abbreviate-file-name (directory-file-name directory))
+          (substring id 0 8)))
+
 (defun shepherd--switch-candidates ()
   "Return completion candidates for every session, live and stored.
 Live sessions come first, each with its state; stored ones follow, marked
@@ -329,26 +353,60 @@ running and one that was left yesterday without a second command for it."
   (let ((entries nil))
     (dolist (session (reverse shepherd--sessions))
       (push (list :session session
-                  :label (format "%s  %s"
-                                 (shepherd-session-label session)
-                                 (abbreviate-file-name
-                                  (directory-file-name (shepherd-session-cwd session))))
+                  :id (shepherd-session-id session)
+                  :label (shepherd--switch-label
+                          (shepherd-session-label session)
+                          (shepherd-session-cwd session)
+                          (or (shepherd-session-id session) ""))
                   :sort (or (shepherd-session-last-activity session) 0)
                   :live t)
             entries))
     (dolist (entry (shepherd-recorded))
       (unless (shepherd-live-session-for (plist-get entry :id))
         (push (list :recorded entry
-                    :label (format "%s  %s"
-                                   (or (and (not (string-empty-p (plist-get entry :title)))
-                                            (plist-get entry :title))
-                                       (substring (plist-get entry :id) 0 8))
-                                   (abbreviate-file-name
-                                    (directory-file-name (plist-get entry :cwd))))
+                    :id (plist-get entry :id)
+                    :label (shepherd--switch-label
+                            (or (and (not (string-empty-p (plist-get entry :title)))
+                                     (plist-get entry :title))
+                                "unnamed")
+                            (plist-get entry :cwd)
+                            (plist-get entry :id))
                     :sort (or (plist-get entry :updated) 0)
                     :live nil)
               entries)))
     (sort entries (lambda (a b) (> (plist-get a :sort) (plist-get b :sort))))))
+
+(defun shepherd--read-session-choice ()
+  "Prompt for one of the known sessions and return its candidate entry.
+Completion matches on the label and resolves through the candidate list by
+position, not by string: a label is unique by construction, and looking a
+chosen label back up by value is the step that silently collapsed
+duplicates when it was not."
+  (let* ((candidates (shepherd--switch-candidates))
+         (labels (mapcar (lambda (entry) (plist-get entry :label)) candidates)))
+    (unless candidates
+      (user-error "No sessions"))
+    (let ((choice (completing-read
+                   (format "Session (%d live, %d stored): "
+                           (cl-count-if (lambda (c) (plist-get c :live)) candidates)
+                           (cl-count-if-not (lambda (c) (plist-get c :live)) candidates))
+                   (lambda (string predicate action)
+                     (if (eq action 'metadata)
+                         '(metadata
+                           (category . shepherd-session)
+                           (annotation-function
+                            . (lambda (candidate)
+                                (let ((entry (nth (cl-position candidate labels
+                                                               :test #'equal)
+                                                  candidates)))
+                                  (when entry
+                                    (concat "  "
+                                            (if (plist-get entry :live)
+                                                (shepherd--state (plist-get entry :session))
+                                              "stored")))))))
+                       (complete-with-action action labels string predicate)))
+                   nil t)))
+      (nth (cl-position choice labels :test #'equal) candidates))))
 
 (defun shepherd--open-session-id (session-id)
   "Open SESSION-ID's transcript, resuming it from the agent's store if needed.
@@ -365,6 +423,12 @@ current buffer: ACP rejects a session id paired with a different directory."
         (message "Resuming %s…" (or (plist-get recorded :title) session-id))
         (shepherd-transcript-open session)))))
 
+(defun shepherd--open-candidate (entry)
+  "Open the session described by candidate ENTRY."
+  (if-let* ((session (plist-get entry :session)))
+      (shepherd-transcript-open session)
+    (shepherd--open-session-id (plist-get entry :id))))
+
 ;;;###autoload
 (defun shepherd-switch (&optional session-id)
   "Switch to an omp session, live or stored, by SESSION-ID or interactively.
@@ -378,79 +442,38 @@ both live sessions and everything the agent has stored."
   (interactive)
   (if session-id
       (shepherd--open-session-id session-id)
-    (let* ((candidates (shepherd--switch-candidates))
-         (label->entry (mapcar (lambda (entry) (cons (plist-get entry :label) entry))
-                               candidates))
-         (labels (mapcar #'car label->entry))
-         (choice (or nil
-                     (completing-read
-                      (format "Session (%d live, %d stored): "
-                              (cl-count-if (lambda (c) (plist-get c :live)) candidates)
-                              (cl-count-if-not (lambda (c) (plist-get c :live)) candidates))
-                      (lambda (string predicate action)
-                        (if (eq action 'metadata)
-                            '(metadata
-                              (category . shepherd-session)
-                              (annotation-function
-                               . (lambda (candidate)
-                                   (let ((entry (cdr (assoc candidate label->entry))))
-                                     (when entry
-                                       (concat "  "
-                                               (if (plist-get entry :live)
-                                                   (shepherd--state (plist-get entry :session))
-                                                 "stored")))))))
-                          (complete-with-action action labels string predicate)))
-                      nil t)))
-         (entry (and choice (cdr (assoc choice label->entry)))))
-    (cond
-     ((null entry) (user-error "No sessions"))
-     ((plist-get entry :session)
-      (shepherd-transcript-open (plist-get entry :session)))
-     (t
-      (let* ((recorded (plist-get entry :recorded))
-             (session (shepherd-start (plist-get recorded :cwd) nil
-                                      (plist-get recorded :id))))
-        (message "Resuming %s…" (or (plist-get recorded :title)
-                                    (plist-get recorded :id)))
-        (shepherd-transcript-open session)))))))
+    (shepherd--open-candidate (shepherd--read-session-choice))))
 
 ;;;###autoload
 (defun shepherd-resume ()
-  "Resume a session the agent has stored."
+  "Resume a session the agent has stored, picking from all of them.
+The label format and the resume path come from the switcher, so the two
+commands cannot disagree about what a session is called or which one a
+label refers to."
   (interactive)
-  (if-let* ((entries (cl-remove-if #'shepherd--recorded-alive-p
-                                   (shepherd-recorded t))))
-      (let* ((labels (mapcar (lambda (entry)
-                               (let ((title (plist-get entry :title)))
-                                 (format "%-40s %s"
-                                         (if (and title (not (string-empty-p title)))
-                                             title
-                                           (substring (plist-get entry :id) 0 8))
-                                         (abbreviate-file-name
-                                          (directory-file-name (plist-get entry :cwd))))))
-                             entries))
-             (choice (completing-read "Resume session: " labels nil t))
-             (index (cl-position choice labels :test #'equal))
-             (entry (nth index entries))
-             (session (shepherd-start (plist-get entry :cwd) nil (plist-get entry :id))))
-        (shepherd-transcript-open session))
-    (user-error "No stored sessions to resume")))
+  (shepherd-recorded t)
+  (let ((choice (shepherd--read-session-choice)))
+    (unless (plist-get choice :recorded)
+      (user-error "That session is already live; use M-x shepherd-switch"))
+    (shepherd--open-candidate choice)))
 
 ;;;; Sessions list
 
 (defvar-keymap shepherd-list-mode-map
-  :doc "Keymap for `shepherd-list-mode'."
+  :doc "Keymap for `shepherd-list-mode'.
+
+Same rule as `shepherd-mode': commands under `C-c', nothing else, so the
+buffer never takes a key away from evil.  `RET' opens the session at point,
+which is the one thing a list is for and the one key `special-mode' users
+expect."
   "RET" #'shepherd-list-visit
-  "o"   #'shepherd-list-visit
-  "n"   #'next-line
-  "p"   #'previous-line
-  "TAB" #'shepherd-list-visit
-  "g"   #'shepherd-list-refresh
-  "r"   #'shepherd-resume
-  "s"   #'shepherd-switch
-  "k"   #'shepherd-list-kill
-  "R"   #'shepherd-list-rename
-  "a"   #'shepherd-list-switch-approval)
+  "C-c o" #'shepherd-list-visit
+  "C-c g" #'shepherd-list-refresh
+  "C-c r" #'shepherd-resume
+  "C-c s" #'shepherd-switch
+  "C-c k" #'shepherd-list-kill
+  "C-c R" #'shepherd-list-rename
+  "C-c a" #'shepherd-list-switch-approval)
 
 (define-derived-mode shepherd-list-mode special-mode "shepherd-sessions"
   "Major mode for listing live shepherd sessions."
@@ -459,9 +482,10 @@ both live sessions and everything the agent has stored."
               (lambda (&rest _) (shepherd-list--refresh))))
 
 (with-eval-after-load 'evil
-  ;; Same reason as `shepherd-mode': under a global `evil-mode' the normal
-  ;; state swallows RET, s, k and g, leaving the list unusable.
-  (evil-set-initial-state 'shepherd-list-mode 'emacs))
+  ;; Same arrangement as `shepherd-mode': normal state for the leader and
+  ;; movement, an intercept map so this buffer's `RET' wins over `evil-ret'.
+  (evil-set-initial-state 'shepherd-list-mode 'normal)
+  (evil-make-intercept-map shepherd-list-mode-map 'normal))
 
 (defconst shepherd-list-buffer-name "*shepherd sessions*"
   "Name of the sessions list buffer.")
