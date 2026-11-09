@@ -110,10 +110,7 @@ whether the session is idle or mid-turn."
   (interactive "sPrompt: ")
   (let ((session (or omp-sessions--session
                      (user-error "Not an omp session buffer"))))
-    (omp-sessions-send-prompt session text)
-    (with-current-buffer (omp-sessions-session-buffer session)
-      (omp-sessions--insert-transcript
-       session (format "\n> %s\n\n" text) 'font-lock-comment-face))))
+    (omp-sessions-send-prompt session text)))
 
 ;;; Starting sessions
 

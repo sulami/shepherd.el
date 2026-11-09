@@ -127,14 +127,24 @@ user's shell path, so the mise install location is checked explicitly."
 omp writes one JSON object per line, so partial lines are buffered."
   (setf (omp-sessions-session-buffer-fill session)
         (concat (or (omp-sessions-session-buffer-fill session) "") chunk))
-  (let ((fill (omp-sessions-session-buffer-fill session))
-        (start 0))
-    (while (string-match "\n" fill start)
-      (let ((line (substring fill start (match-beginning 0))))
-        (setq start (match-end 0))
-        (unless (string-empty-p (string-trim line))
-          (omp-sessions--handle-line session line)))
-      (setf (omp-sessions-session-buffer-fill session) (substring fill start)))))
+  ;; Take one line at a time, re-reading the slot each iteration and
+  ;; shortening it in place. Handling a line can block -- the `ask'
+  ;; permission policy prompts with `y-or-n-p' -- and Emacs runs process
+  ;; filters while waiting for keyboard input, so a nested call can append
+  ;; to the slot. Holding a local snapshot across the handler would then
+  ;; overwrite whatever the nested call buffered, silently dropping it.
+  (let (line)
+    (while (setq line (omp-sessions--take-line session))
+      (unless (string-empty-p (string-trim line))
+        (omp-sessions--handle-line session line)))))
+
+(defun omp-sessions--take-line (session)
+  "Pop the first complete line from SESSION's buffer, or return nil."
+  (let ((fill (omp-sessions-session-buffer-fill session)))
+    (when-let* ((newline (string-match "\n" fill)))
+      (prog1 (substring fill 0 newline)
+        (setf (omp-sessions-session-buffer-fill session)
+              (substring fill (1+ newline)))))))
 
 (defun omp-sessions--handle-line (session line)
   "Dispatch one JSON LINE from SESSION."
@@ -212,18 +222,25 @@ blocks."
 (defun omp-sessions--ask-permission (session tool options)
   "Ask the user about TOOL for SESSION, given OPTIONS.
 Returns `allow' or `cancel'.  Runs inside the process filter, so it must
-use a plain blocking prompt rather than the minibuffer machinery a
-command would."
+use a plain blocking prompt rather than a command's minibuffer setup.
+
+A quit or an error must not escape: it would unwind past the reply and
+leave the prompt request pending, which is the hang this function exists
+to prevent.  Any failure therefore degrades to `cancel'."
   (let* ((label (or tool "a tool"))
          (allow (cl-find-if (lambda (o)
                               (string-prefix-p "allow" (or (alist-get 'kind o) "")))
                             options)))
-    (if (and allow
-             (y-or-n-p (format "omp (%s) wants to: %s — allow? "
-                               (omp-sessions--short-name session)
-                               label)))
-        'allow
-      'cancel)))
+    (if (not allow)
+        'cancel
+      (condition-case nil
+          (if (y-or-n-p (format "omp (%s) wants to: %s — allow? "
+                                (omp-sessions--short-name session)
+                                label))
+              'allow
+            'cancel)
+        (quit 'cancel)
+        (error 'cancel)))))
 
 (defun omp-sessions--short-name (session)
   "Return a short label for SESSION, for prompts and messages."
@@ -408,6 +425,12 @@ CALLBACK is called with the session when the turn ends."
                 (omp-sessions-session-status session)))
   (setf (omp-sessions-session-output session) ""
         (omp-sessions-session-status session) 'busy)
+  ;; Record the question here rather than in the command that sent it, so
+  ;; every entry point -- the transcript, the list, and the project command
+  ;; -- leaves the prompt visible above its answer.
+  (omp-sessions--insert-transcript session
+                                   (format "\n> %s\n\n" text)
+                                   'font-lock-comment-face)
   (omp-sessions--notify session)
   (omp-sessions--request
    session "session/prompt"
