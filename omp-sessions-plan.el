@@ -30,6 +30,8 @@
 (require 'subr-x)
 (require 'omp-sessions-core)
 
+(declare-function omp-sessions--current-session "omp-sessions" ())
+
 
 (defgroup omp-sessions nil
   "Run and observe omp sessions from Emacs."
@@ -117,11 +119,12 @@ older version, or by a render that ran twice -- cannot survive as rubble."
       (setq start (text-property-not-all (point-min) (point-max)
                                          omp-sessions-plan-section-property nil)))))
 
-(defun omp-sessions-insert-plan (session)
+(defun omp-sessions-insert-plan (&optional session)
   "Render SESSION's plan at the end of its transcript.
 The previous rendering is removed first, so this is safe to call on every
 plan update.  With no plan, or an empty one, nothing is shown: an empty
 checklist is noise, and a stale one would lie."
+  (interactive (list (omp-sessions--current-session)))
   (let ((buffer (omp-sessions-session-buffer session)))
     (when (buffer-live-p buffer)
       (with-current-buffer buffer

@@ -32,6 +32,8 @@
 (require 'subr-x)
 (require 'omp-sessions-core)
 
+(declare-function omp-sessions--current-session "omp-sessions" ())
+
 
 (defgroup omp-sessions nil
   "Run and observe omp sessions from Emacs."
@@ -115,6 +117,7 @@ This is the agent's report, not the repository's state; see
   "Show the working tree's changes for SESSION's project.
 Authoritative and may include unrelated edits; use
 `omp-sessions-show-diff' for what the agent reported."
+  (interactive (list (omp-sessions--current-session)))
   (let ((default-directory (omp-sessions-session-cwd session)))
     (if (fboundp 'magit-status)
         (magit-status default-directory)
@@ -122,6 +125,7 @@ Authoritative and may include unrelated edits; use
 
 (defun omp-sessions-visit-location (session)
   "Open the first file the current turn's tool calls touched."
+  (interactive (list (omp-sessions--current-session)))
   (let ((path (car (omp-sessions-session-locations session))))
     (if path
         (find-file path)

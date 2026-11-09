@@ -102,7 +102,7 @@
   "d"   #'omp-sessions-diff-at-point
   "D"   #'omp-sessions-show-repo-diff
   "o"   #'omp-sessions-visit-location
-  "C-c s" #'omp-sessions-steer-cancel
+  "C-c s" #'omp-sessions-steer-edit
   "C-c p" #'omp-sessions-insert-plan
   "TAB" #'omp-sessions-toggle-fold
   "S-TAB" #'omp-sessions-toggle-all-folds
@@ -336,19 +336,24 @@ and never grows past the width reserved for it."
           ((< seconds 86400) (format "%dh" (/ seconds 3600)))
           (t (format "%dd" (/ seconds 86400))))))
 
-(defun omp-sessions--day-name (time)
-  "Return the group heading for TIME: Today, Yesterday, a weekday, or Older.
-Days 2 to 6 back get their weekday name; 7 to 30 collapse into one bucket,
-beyond that Older.  A future timestamp reads as Today rather than sorting
-into the future."
+(defun omp-sessions--day-rank (time)
+  "Return (HEADING . RANK) for TIME.
+Rank orders the headings by distance: Today 0, Yesterday 1, a weekday its
+day count, then the wider buckets.  Sorting the headings by name instead
+would put \"Older\" before \"Previous 30 days\" and order weekdays
+alphabetically rather than by how long ago they were."
   (let* ((today (time-to-days nil))
          (when (time-to-days time))
          (days (- today when)))
-    (cond ((<= days 0) "Today")
-          ((= days 1) "Yesterday")
-          ((<= days 6) (format-time-string "%A" time))
-          ((<= days 30) "Previous 30 days")
-          (t "Older"))))
+    (cond ((<= days 0) (cons "Today" 0))
+          ((= days 1) (cons "Yesterday" 1))
+          ((<= days 6) (cons (format-time-string "%A" time) days))
+          ((<= days 30) (cons "Previous 30 days" 7))
+          (t (cons "Older" 8)))))
+
+(defun omp-sessions--day-name (time)
+  "Return the group heading for TIME.  See `omp-sessions--day-rank'."
+  (car (omp-sessions--day-rank time)))
 
 (defun omp-sessions--needs-attention-p (session)
   "Non-nil when SESSION is waiting on the user.
@@ -358,29 +363,32 @@ that has stopped with something for the reader to answer."
        (eq (omp-sessions-session-status session) 'waiting)))
 
 (defun omp-sessions-list--entries ()
-  "Return sessions grouped for display.
-Attention first, then day buckets, most recent first within each group."
-  (let ((groups (make-hash-table :test #'equal)))
+  "Return (HEADING . SESSIONS) groups for display, empty ones omitted.
+Attention first, then day buckets by distance, most recent first within
+each group."
+  (let ((groups (make-hash-table :test #'equal))
+        (ranks (make-hash-table :test #'equal)))
     (dolist (session omp-sessions--sessions)
       (let* ((activity (omp-sessions-session-last-activity session))
-             (heading (if (omp-sessions--needs-attention-p session)
-                          "Needs attention"
-                        (omp-sessions--day-name
-                         (or activity (seconds-to-time 0))))))
-        (puthash heading (cons session (gethash heading groups)) groups)))
-    ;; Fix the group order independently of insertion.
+             (attention (omp-sessions--needs-attention-p session))
+             (pair (if attention
+                       (cons "Needs attention" -1)
+                     (omp-sessions--day-rank (or activity (seconds-to-time 0)))))
+             (heading (car pair)))
+        (puthash heading (cons session (gethash heading groups)) groups)
+        (puthash heading (cdr pair) ranks)))
+    ;; A heading with no sessions is not information; drop it rather than
+    ;; printing an empty group.
     (mapcar (lambda (heading)
               (cons heading
                     (sort (gethash heading groups)
                           (lambda (a b)
                             (> (or (omp-sessions-session-last-activity a) 0)
                                (or (omp-sessions-session-last-activity b) 0))))))
-            (let ((order '("Needs attention" "Today" "Yesterday")))
-              (append order
-                      (cl-remove-if
-                       (lambda (h) (member h order))
-                       (sort (hash-table-keys groups)
-                             (lambda (a b) (string< a b)))))))))
+            (sort (hash-table-keys groups)
+                  (lambda (a b)
+                    (let ((ra (gethash a ranks)) (rb (gethash b ranks)))
+                      (if (= ra rb) (string< a b) (< ra rb))))))))
 
 (defun omp-sessions--state (session)
   "Return the display state string for SESSION."

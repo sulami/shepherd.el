@@ -89,6 +89,8 @@ status is back to idle, so it is the right place for notifications and
 anything that must not run on every state change."
   :type 'hook)
 
+(declare-function omp-sessions--current-session "omp-sessions" ())
+
 (defconst omp-sessions--protocol-version 1
   "ACP protocol version this client speaks.")
 
@@ -689,8 +691,12 @@ DIRECTORY instead of creating a new one, which is how a session survives
 an Emacs restart: omp stores transcripts itself, so the id is all that
 needs keeping."
   (let* ((default-directory (file-name-as-directory (expand-file-name directory)))
+         ;; Stamp creation: a session opened and not yet prompted is new, and
+         ;; with no timestamp it would sort into "Older" below chats used
+         ;; months ago.
          (session (omp-sessions-session--create :cwd default-directory
-                                                :status 'starting))
+                                                :status 'starting
+                                                :last-activity (float-time)))
          (name (format "omp:%s" (file-name-nondirectory
                                  (directory-file-name default-directory))))
          (process (make-process
@@ -790,6 +796,9 @@ it is queued instead and flushed when the turn ends.  See
   (if (eq (omp-sessions-session-status session) 'idle)
       (omp-sessions--send-prompt-now session text callback)
     (setf (omp-sessions-session-queued-steer session) text)
+    ;; Echo it once, marked queued.  The flush edits this line rather than
+    ;; echoing the text again, so the transcript does not show the same
+    ;; prompt twice.
     (omp-sessions--insert-transcript
      session (format "\n> %s   [queued]\n" text) 'font-lock-comment-face)
     (omp-sessions--notify session)
@@ -805,18 +814,42 @@ The caller re-enters it for editing; nothing is sent."
     (omp-sessions--notify session)
     queued))
 
+(defun omp-sessions-steer-edit ()
+  "Take back the queued prompt and put it back in the prompt for editing."
+  (interactive)
+  (let* ((session (omp-sessions--current-session))
+         (text (omp-sessions-steer-cancel session))
+         (edited (read-string "Edit queued prompt: " text)))
+    (unless (string-empty-p edited)
+      (omp-sessions-send-prompt session edited))))
+
 (defun omp-sessions--flush-steer (session)
   "Send SESSION's queued prompt, if the turn has ended."
   (when (and (omp-sessions-session-queued-steer session)
              (eq (omp-sessions-session-status session) 'idle))
     (let ((text (omp-sessions-session-queued-steer session)))
       (setf (omp-sessions-session-queued-steer session) nil)
-      (omp-sessions--send-prompt-now session text))))
+      ;; Drop the [queued] marker from the line already in the transcript,
+      ;; then send without echoing again.
+      (omp-sessions--clear-queued-marker session)
+      (omp-sessions--send-prompt-now session text nil t))))
 
-(defun omp-sessions--send-prompt-now (session text &optional callback)
+(defun omp-sessions--clear-queued-marker (session)
+  "Remove the queued marker from SESSION's transcript, if present."
+  (let ((buffer (omp-sessions-session-buffer session)))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (let ((inhibit-read-only t))
+          (save-excursion
+            (goto-char (point-min))
+            (while (re-search-forward "   \\[queued\\]$" nil t)
+              (replace-match "" t t))))))))
+
+(defun omp-sessions--send-prompt-now (session text &optional callback no-echo)
   "Send TEXT to SESSION immediately, which must be idle.
 CALLBACK runs when the turn ends.  Split from `omp-sessions-send-prompt'
-so the queued path can bypass the queue without recursing."
+so the queued path can bypass the queue without recursing.  NO-ECHO skips
+the transcript echo, for a prompt already shown as queued."
   (unless (eq (omp-sessions-session-status session) 'idle)
     (user-error "Session is not ready (status: %s)"
                 (omp-sessions-session-status session)))
@@ -829,7 +862,8 @@ so the queued path can bypass the queue without recursing."
   ;; Record the question here rather than in the command that sent it, so
   ;; every entry point -- the transcript, the list, and the project command
   ;; -- leaves the prompt visible above its answer.
-  (omp-sessions--start-prompt-block session text)
+  (unless no-echo
+    (omp-sessions--start-prompt-block session text))
   (omp-sessions--notify session)
   (omp-sessions--request
    session "session/prompt"
