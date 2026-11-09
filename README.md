@@ -31,6 +31,9 @@ refreshes.  In a transcript: `RET`/`i` sends a prompt, `m` switches the
 model, `q` buries it.  The mode line shows the turn state and the current
 model.
 
+Both modes use evil's Emacs state, so a global `evil-mode` does not
+shadow those keys.
+
 ## Approvals
 
 omp asks before running commands or writing files, and a client that
