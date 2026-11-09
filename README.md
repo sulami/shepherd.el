@@ -70,6 +70,6 @@ sessions, so neither distinguishes busy from idle.
 
 Prototype. It speaks ACP v1 over newline-delimited JSON-RPC on stdio, streams
 assistant text, thoughts, tool-call titles, usage and cost, and answers
-permission requests by cancelling them — it will not approve edits on your
-behalf. Not yet done: resuming existing sessions, editing transcripts,
-model/mode switching, and a text-property transcript rendering.
+permission requests according to `omp-sessions-permission-action`. Not yet
+done: resuming existing sessions, editing transcripts, model/mode switching,
+and a text-property transcript rendering.

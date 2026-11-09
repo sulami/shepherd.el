@@ -23,8 +23,9 @@
 ;;   M-x omp-sessions-list       show every session and its turn state
 ;;   M-x omp-sessions-send       prompt the session at point
 ;;
-;; The session buffer is a `fundamental-mode' transcript with a mode line
-;; indicator; the list buffer refreshes on every turn boundary.
+;; The session buffer uses `omp-sessions-mode', a read-only transcript
+;; with a mode line indicator; the list buffer refreshes on every turn
+;; boundary.
 
 ;;; Code:
 
@@ -36,10 +37,6 @@
   "Run and observe omp sessions from Emacs."
   :group 'tools
   :prefix "omp-sessions-")
-
-(defcustom omp-sessions-transcript-fringe t
-  "Non-nil to keep the transcript read-only."
-  :type 'boolean)
 
 (defvar-local omp-sessions--session nil
   "The session struct a transcript buffer displays.")
@@ -98,9 +95,7 @@ whether the session is idle or mid-turn."
   (let ((buffer (omp-sessions-session-buffer session)))
     (with-current-buffer buffer
       (omp-sessions-mode)
-      (setq-local omp-sessions--session session)
-      (when omp-sessions-transcript-fringe
-        (setq buffer-read-only t)))
+      (setq-local omp-sessions--session session))
     (pop-to-buffer buffer)))
 
 ;;; Turns
