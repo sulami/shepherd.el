@@ -474,7 +474,10 @@ the whole reasoning or answer rather than a fragment of it.
 
 The body carries the same face as the heading: giving only the heading a
 face leaves the reasoning at the default foreground, which is exactly the
-distinction the grey is meant to make."
+distinction the grey is meant to make.  Tool bodies are the exception --
+they stay at the default face so command output does not become the
+loudest thing in the buffer, which it would, since it inherits a
+red-and-bold warning face under most themes."
   (unless (eq (omp-sessions-session-open-block session) kind)
     (omp-sessions--open-block session kind
                               (pcase kind
@@ -482,8 +485,9 @@ distinction the grey is meant to make."
                                 ('answer "Response")
                                 (_ (capitalize (symbol-name kind))))))
   (omp-sessions--insert-transcript session text
-                                   (unless (eq kind 'answer)
-                                     (omp-sessions--block-face kind))
+                                   (pcase kind
+                                     ('reasoning (omp-sessions--block-face kind))
+                                     (_ nil))
                                    t))
 
 (defun omp-sessions--apply-update (session update)
@@ -522,18 +526,31 @@ distinction the grey is meant to make."
       ;; `content' -- a vector of blocks, `{type: content, content: {text}}'
       ;; among them.  `rawOutput' also holds the result, but it is the whole
       ;; raw blob and can run to megabytes, so it is not read here.
-      (let* ((blocks (append (alist-get 'content update) nil))
-             (lines (delq nil
-                          (mapcar (lambda (block)
-                                    (let ((inner (alist-get 'content block)))
-                                      (and (equal (alist-get 'type block) "content")
-                                           (equal (alist-get 'type inner) "text")
-                                           (alist-get 'text inner))))
-                                  blocks)))
-             (output (when lines (mapconcat #'identity lines "\n"))))
-        (when (and output (not (string-empty-p (string-trim output))))
-          (omp-sessions--append-block-text
-           session (omp-sessions--truncate-text output 4000) 'tool))))
+      ;;
+      ;; Only a finished call is appended.  The agent emits one of these per
+      ;; progress frame with status `in_progress', each repeating the command
+      ;; and the partial output so far, so appending them all would print the
+      ;; same command several times per call as the output grows.
+      (when (member (alist-get 'status update) '("completed" "failed"))
+        (let* ((blocks (append (alist-get 'content update) nil))
+               (texts (delq nil
+                            (mapcar (lambda (block)
+                                      (let ((inner (alist-get 'content block)))
+                                        (and (equal (alist-get 'type block) "content")
+                                             (equal (alist-get 'type inner) "text")
+                                             (alist-get 'text inner))))
+                                    blocks)))
+               ;; The first block repeats the command, which the heading
+               ;; already shows, and the agent sends the same result twice
+               ;; (once with a trailing newline), so drop the echo and
+               ;; collapse identical results.
+               (results (delete-dups
+                         (delq nil (mapcar #'string-trim
+                                           (cdr texts)))))
+               (output (when results (mapconcat #'identity results "\n"))))
+          (when (and output (not (string-empty-p output)))
+            (omp-sessions--append-block-text
+             session (omp-sessions--truncate-text output 4000) 'tool)))))
      ((equal kind "usage_update")
       ;; Cost grows during a turn, so this has to refresh the mode line
       ;; rather than wait for the turn to end.
