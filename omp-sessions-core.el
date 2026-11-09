@@ -360,24 +360,36 @@ shift where streamed output lands."
 (defun omp-sessions--insert-transcript (session text &optional face)
   "Append TEXT to SESSION's transcript buffer, in FACE when given.
 Keeps point at the end when it was already there, so streaming output
-does not fight a reader who scrolled up."
+does not fight a reader who scrolled up.
+
+When the block currently receiving text is folded, the new text is made
+invisible as it arrives.  Folding a reasoning section while the agent is
+still thinking otherwise leaves the newly streamed text showing under a
+hidden prefix, which is exactly backwards."
   (let ((buffer (omp-sessions-session-buffer session)))
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
-        (let ((inhibit-read-only t)
-              (at-end (= (point) (point-max)))
-              (marker (omp-sessions--insert-position session buffer)))
+        (let* ((inhibit-read-only t)
+               (at-end (= (point) (point-max)))
+               (marker (omp-sessions--insert-position session buffer))
+               (section (omp-sessions--section-at (1- (marker-position marker))))
+               (folded (plist-get section :folded))
+               (start (marker-position marker)))
           (save-excursion
             (goto-char marker)
             (insert (if face (propertize text 'face face) text))
             (set-marker marker (point)))
+          (when folded
+            (put-text-property start (point-max) 'invisible 'omp-sessions-fold))
           (when at-end (goto-char (point-max))))))))
 
 (defvar omp-sessions--sections nil
   "Registered transcript sections, newest first.
-Each entry is a plist of :buffer, :start and :end; :end is a marker so a
-section grows as text streams into it, and starting a new section closes
-the previous one.")
+Each entry is a plist of :buffer, :start, :end and :folded.  :end is a
+marker so the section grows as text streams into it, and starting a new
+section closes the previous one.  :folded is kept here rather than being
+read back from the text, because text that has not been streamed in yet
+cannot carry an `invisible' property.")
 
 (defun omp-sessions--register-section (buffer start)
   "Record a section in BUFFER beginning at START, ending at buffer end.
@@ -390,8 +402,18 @@ starting a new section closes the previous one by pinning its end."
       (setf (plist-get previous :end) (copy-marker start)))
     (push (list :buffer buffer
                 :start start
-                :end (copy-marker (point-max) t))
+                :end (copy-marker (point-max) t)
+                :folded nil)
           omp-sessions--sections)))
+
+(defun omp-sessions--section-at (pos)
+  "Return the section plist containing POS, or nil."
+  (let ((buffer (current-buffer)))
+    (when (boundp 'omp-sessions--sections)
+      (cl-find-if (lambda (section)
+                    (and (eq (plist-get section :buffer) buffer)
+                         (<= (plist-get section :start) pos)))
+                  omp-sessions--sections))))
 
 (defun omp-sessions--open-block (session kind heading)
   "Start a new collapsible KIND section in SESSION's transcript.
@@ -504,9 +526,13 @@ the whole reasoning or answer rather than a fragment of it."
 
 ;;; Session lifecycle
 
-(defun omp-sessions-start (directory &optional callback)
-  "Start a new omp session in DIRECTORY.
-CALLBACK is called with the session once it is ready to take a prompt."
+(defun omp-sessions-start (directory &optional callback session-id)
+  "Start an omp session in DIRECTORY.
+CALLBACK is called with the session once it is ready to take a prompt.
+When SESSION-ID is given, the agent resumes that existing session in
+DIRECTORY instead of creating a new one, which is how a session survives
+an Emacs restart: omp stores transcripts itself, so the id is all that
+needs keeping."
   (let* ((default-directory (file-name-as-directory (expand-file-name directory)))
          (session (omp-sessions-session--create :cwd default-directory
                                                 :status 'starting))
@@ -553,15 +579,19 @@ CALLBACK is called with the session once it is ready to take a prompt."
                    (omp-sessions-session-last-error session)
                    (alist-get 'message error))
              (omp-sessions--notify session))
-         (omp-sessions--create-session session callback))))
+         (omp-sessions--attach-session session callback session-id))))
     session))
 
-(defun omp-sessions--create-session (session callback)
-  "Ask the agent for a session id for SESSION, then call CALLBACK."
+(defun omp-sessions--attach-session (session callback &optional session-id)
+  "Attach SESSION to SESSION-ID, or create a new one, then call CALLBACK."
   (omp-sessions--request
-   session "session/new"
-   `((cwd . ,(omp-sessions-session-cwd session))
-     (mcpServers . []))
+   session (if session-id "session/resume" "session/new")
+   (if session-id
+       `((sessionId . ,session-id)
+         (cwd . ,(omp-sessions-session-cwd session))
+         (mcpServers . []))
+     `((cwd . ,(omp-sessions-session-cwd session))
+       (mcpServers . [])))
    (lambda (reply)
      (cond
       ((alist-get 'error reply)
@@ -571,10 +601,13 @@ CALLBACK is called with the session once it is ready to take a prompt."
        (omp-sessions--notify session))
       (t
        (setf (omp-sessions-session-id session)
-             (alist-get 'sessionId (alist-get 'result reply))
+             (or (alist-get 'sessionId (alist-get 'result reply)) session-id)
              (omp-sessions-session-status session) 'idle)
        (omp-sessions--store-config-options
         session (alist-get 'configOptions (alist-get 'result reply)))
+       ;; Record immediately, not only at turn boundaries: a session that
+       ;; is opened and never prompted should still be resumable.
+       (omp-sessions-record session)
        (omp-sessions--notify session)
        (when callback (funcall callback session)))))))
 
@@ -633,6 +666,62 @@ CALLBACK is called with the session when the turn ends."
   (when (buffer-live-p (omp-sessions-session-buffer session))
     (with-current-buffer (omp-sessions-session-buffer session)
       (run-hook-with-args 'omp-sessions-turn-hook session))))
+
+;;; Persistence
+
+(defcustom omp-sessions-state-file
+  (expand-file-name "omp-sessions/sessions.eld" user-emacs-directory)
+  "File recording sessions started from Emacs.
+omp keeps the transcripts itself; this only remembers which sessions
+belong to which project and what they were called, so they can be
+reopened after a restart."
+  :type 'file)
+
+(defun omp-sessions--read-state ()
+  "Return the recorded sessions as a list of plists."
+  (if (file-readable-p omp-sessions-state-file)
+      (condition-case err
+          (with-temp-buffer
+            (insert-file-contents omp-sessions-state-file)
+            (read (current-buffer)))
+        (error
+         (message "omp-sessions: could not read state: %s" (cadr err))
+         nil))
+    nil))
+
+(defun omp-sessions--write-state (entries)
+  "Write ENTRIES, a list of session plists, to `omp-sessions-state-file'."
+  (make-directory (file-name-directory omp-sessions-state-file) t)
+  (with-temp-file omp-sessions-state-file
+    (let ((print-length nil) (print-level nil))
+      (insert ";; omp sessions, written by omp-sessions.el\n")
+      (pp entries (current-buffer)))))
+
+(defun omp-sessions-record (session)
+  "Record SESSION so it can be resumed later.
+Keyed by session id, since that is what the agent needs to reload it."
+  (when-let* ((id (omp-sessions-session-id session)))
+    (let* ((state (omp-sessions--read-state))
+           (entry (list :id id
+                        :cwd (omp-sessions-session-cwd session)
+                        :title (omp-sessions-session-title session)
+                        :updated (float-time)))
+           (rest (cl-remove-if (lambda (e) (equal (plist-get e :id) id)) state)))
+      (omp-sessions--write-state (cons entry rest)))))
+
+(defun omp-sessions-forget (session)
+  "Drop SESSION from the recorded list."
+  (when-let* ((id (omp-sessions-session-id session)))
+    (omp-sessions--write-state
+     (cl-remove-if (lambda (e) (equal (plist-get e :id) id))
+                   (omp-sessions--read-state)))))
+
+(defun omp-sessions-recorded ()
+  "Return recorded sessions, newest first."
+  (sort (copy-sequence (omp-sessions--read-state))
+        (lambda (a b)
+          (> (or (plist-get a :updated) 0)
+             (or (plist-get b :updated) 0)))))
 
 (provide 'omp-sessions-core)
 ;;; omp-sessions-core.el ends here

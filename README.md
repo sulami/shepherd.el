@@ -25,13 +25,18 @@ inferred from files on disk.
 - `M-x omp-sessions-switch-model` changes the model for the current session,
   completing over the agent's own list.
 - `M-x omp-sessions-switch-thinking` does the same for the thinking level.
-- `M-x omp-sessions-switch-mode` switches between `default`, which runs tools,
-  and `plan`, which drafts a plan first.
+- `M-x omp-sessions-switch-mode` switches between `default`, which runs
+  tools, and `plan`, which drafts a plan first.
+- `M-x omp-sessions-resume` reopens a session you started earlier, in its
+  project directory. Sessions are recorded in
+  `omp-sessions-state-file` as they are created, so they survive an Emacs
+  restart; the transcript itself stays in omp's own store.
 
-In the sessions list: `RET` opens a transcript, `k` stops a session, `g`
-refreshes.  In a transcript: `RET`/`i` sends a prompt, `m` switches the
-model, `t` the thinking level, `M` the agent mode, `TAB` folds the section
-at point, `S-TAB` folds or unfolds all of them, `q` buries it.
+In the sessions list: `RET` opens a transcript, `r` resumes a recorded
+session, `k` stops a session, `g` refreshes.  In a transcript: `RET`/`i`
+sends a prompt, `m` switches the model, `t` the thinking level, `M` the
+agent mode, `TAB` folds the section at point, `S-TAB` folds or unfolds
+all of them, `q` buries it.
 
 The transcript groups streamed output into sections — reasoning, response,
 tool calls — so `TAB` can collapse a long chain of thought down to its

@@ -78,57 +78,51 @@
 
 (defun omp-sessions--section-bounds (pos)
   "Return (START . END) covering the transcript section containing POS, or nil.
-Sections are recorded at creation time rather than derived from a text
-property: a `next-single-property-change' walk stops at the end of the
-heading's own text, not at the next heading, so property ranges cannot
-describe a section body that is still being appended to.
-
-Sections are registered newest-first, so the *first* entry whose start is
-at or before POS is the innermost one containing it; taking the last such
-entry would return the top of the transcript instead.
-
 Returns nil when POS falls outside every section, for instance in the
 prompt echo above the first one; callers must treat that as \"nothing to
 fold\" rather than defaulting to the whole buffer."
-  (let ((buffer (current-buffer)))
-    (when-let* ((section (cl-find-if
-                          (lambda (candidate)
-                            (and (eq (plist-get candidate :buffer) buffer)
-                                 (<= (plist-get candidate :start) pos)))
-                          (and (boundp 'omp-sessions--sections)
-                               omp-sessions--sections))))
-      (cons (plist-get section :start) (plist-get section :end)))))
+  (when-let* ((section (omp-sessions--section-at pos)))
+    (cons (plist-get section :start) (plist-get section :end))))
+
+(defun omp-sessions--set-section-folded (section folded)
+  "Mark SECTION as FOLDED and apply that to its body and heading.
+Only the body is made invisible; the heading stays readable, and its own
+face is restored rather than replaced, so folding and unfolding is not
+lossy."
+  (let* ((start (plist-get section :start))
+         (end (plist-get section :end))
+         (body-start (save-excursion
+                       (goto-char start)
+                       (line-beginning-position 2)))
+         (heading-end (save-excursion
+                        (goto-char start)
+                        (line-end-position))))
+    (setf (plist-get section :folded) folded)
+    (when (< body-start end)
+      (let ((inhibit-read-only t))
+        (save-excursion
+          (remove-text-properties body-start end '(invisible nil))
+          (when folded
+            (put-text-property body-start end 'invisible 'omp-sessions-fold))
+          (remove-text-properties start heading-end '(face nil))
+          (add-face-text-property
+           start heading-end
+           (if folded 'bold
+             (omp-sessions--block-face
+              (get-text-property start 'omp-sessions-heading)))
+           nil))))))
 
 (defun omp-sessions-toggle-fold (&optional pos)
   "Fold or unfold the section at POS, defaulting to point.
 Uses `invisible' text properties rather than `outline-mode': a process
 filter appends the transcript, and text properties travel with the text
-they were put on, whereas overlays would have to be moved on every chunk."
+they were put on, whereas overlays would have to be moved on every chunk.
+The folded state is also recorded on the section, so text streamed in
+later is hidden too."
   (interactive)
-  (let ((pos (or pos (point))))
-    (when-let* ((bounds (omp-sessions--section-bounds pos))
-                (start (car bounds))
-                (end (cdr bounds)))
-      ;; Both positions have to be computed from START: `line-end-position'
-      ;; reads the current point, and folding is usually invoked from inside
-      ;; a body, which would otherwise bold everything between the heading
-      ;; and the caller's line.
-      (let ((body-start (save-excursion
-                          (goto-char start)
-                          (line-beginning-position 2)))
-            (heading-end (save-excursion
-                           (goto-char start)
-                           (line-end-position))))
-        (when (< body-start end)
-          (let ((inhibit-read-only t)
-                (folded (get-text-property body-start 'invisible)))
-            (save-excursion
-              (remove-text-properties body-start end '(invisible nil))
-              (unless folded
-                (put-text-property body-start end 'invisible 'omp-sessions-fold))
-              (remove-text-properties start heading-end '(face nil))
-              (unless folded
-                (add-face-text-property start heading-end 'bold nil)))))))))
+  (when-let* ((section (omp-sessions--section-at (or pos (point)))))
+    (omp-sessions--set-section-folded
+     section (not (plist-get section :folded)))))
 
 (defun omp-sessions-toggle-all-folds ()
   "Fold or unfold every section in the transcript."
@@ -136,22 +130,12 @@ they were put on, whereas overlays would have to be moved on every chunk."
   (let* ((buffer (current-buffer))
          (sections (cl-remove-if-not (lambda (section)
                                        (eq (plist-get section :buffer) buffer))
-                                     (reverse omp-sessions--sections)))
-         (starts (mapcar (lambda (section) (plist-get section :start)) sections)))
-    (when starts
+                                     (reverse omp-sessions--sections))))
+    (when sections
       ;; The first section decides the direction for all of them.
-      (let* ((first (car starts))
-             (folded (save-excursion
-                       (goto-char first)
-                       (get-text-property (line-beginning-position 2) 'invisible))))
-        (dolist (start starts)
-          (unless (eq (and folded t)
-                      (save-excursion
-                        (goto-char start)
-                        (and (get-text-property (line-beginning-position 2)
-                                                'invisible)
-                             t)))
-            (omp-sessions-toggle-fold start)))))))
+      (let ((target (not (plist-get (car sections) :folded))))
+        (dolist (section sections)
+          (omp-sessions--set-section-folded section target))))))
 
 (define-derived-mode omp-sessions-mode special-mode "omp"
   "Major mode for an omp session transcript.
@@ -253,6 +237,7 @@ Sections (reasoning, response, tool calls) fold with \\[omp-sessions-toggle-fold
   "n"   #'next-line
   "p"   #'previous-line
   "g"   #'omp-sessions-list--refresh
+  "r"   #'omp-sessions-resume
   "k"   #'omp-sessions-list-kill
   "s"   #'omp-sessions-list-send)
 
@@ -461,6 +446,41 @@ Returns the value string, completing over both the value and its label."
   ;; Same reason as `omp-sessions-mode': under a global `evil-mode' the
   ;; normal state swallows RET, s, k and g, leaving the list unusable.
   (evil-set-initial-state 'omp-sessions-list-mode 'emacs))
+
+;;; Persistence commands
+
+(defun omp-sessions--describe-entry (entry)
+  "Return a completion candidate for recorded session ENTRY."
+  (format "%-22s %s"
+          (or (and (plist-get entry :title)
+                   (not (string-empty-p (plist-get entry :title)))
+                   (plist-get entry :title))
+              (substring (plist-get entry :id) 0 8))
+          (abbreviate-file-name (directory-file-name (plist-get entry :cwd)))))
+
+;;;###autoload
+(defun omp-sessions-resume (entry)
+  "Resume the recorded session ENTRY in its project directory."
+  (interactive
+   (let ((recorded (omp-sessions-recorded)))
+     (unless recorded (user-error "No recorded sessions; start one with M-x omp-sessions-new"))
+     (list (nth (cl-position (completing-read
+                              "Resume omp session: "
+                              (mapcar #'omp-sessions--describe-entry recorded)
+                              nil t)
+                             (mapcar #'omp-sessions--describe-entry recorded)
+                             :test #'equal)
+                recorded))))
+  (let ((session (omp-sessions-start (plist-get entry :cwd) nil (plist-get entry :id))))
+    (message "Resuming omp session in %s…" (plist-get entry :cwd))
+    (omp-sessions--open-transcript session)))
+
+(defun omp-sessions--record-on-ready (session)
+  "Record SESSION once it has an id, so it can be resumed later."
+  (when (omp-sessions-session-id session)
+    (omp-sessions-record session)))
+
+(add-hook 'omp-sessions-turn-hook #'omp-sessions--record-on-ready)
 
 (provide 'omp-sessions)
 ;;; omp-sessions.el ends here
