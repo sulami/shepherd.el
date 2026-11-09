@@ -83,6 +83,15 @@ whether the session is idle or mid-turn."
   (setq-local mode-line-process
               '(:eval (omp-sessions--mode-line-status omp-sessions--session))))
 
+(declare-function evil-set-initial-state "evil-core" (mode state))
+
+(with-eval-after-load 'evil
+  ;; `special-mode' lands in normal state under a global `evil-mode', which
+  ;; rebinds RET and `i' to `evil-ret'/`evil-insert', so the transcript's
+  ;; own keys never fire.  Keep the mode in Emacs state; it is a read-only
+  ;; log rather than an editing buffer.
+  (evil-set-initial-state 'omp-sessions-mode 'emacs))
+
 (defun omp-sessions-refresh-list ()
   "Refresh the sessions list buffer, if it exists."
   (interactive)
@@ -333,6 +342,11 @@ Returns the value string, completing over both the value and its label."
       (force-mode-line-update))))
 
 (add-hook 'omp-sessions-turn-hook #'omp-sessions--after-turn)
+
+(with-eval-after-load 'evil
+  ;; Same reason as `omp-sessions-mode': under a global `evil-mode' the
+  ;; normal state swallows RET, s, k and g, leaving the list unusable.
+  (evil-set-initial-state 'omp-sessions-list-mode 'emacs))
 
 (provide 'omp-sessions)
 ;;; omp-sessions.el ends here
