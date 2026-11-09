@@ -69,6 +69,8 @@
   "i"   #'omp-sessions-send
   "C-c C-c" #'omp-sessions-send
   "m"   #'omp-sessions-switch-model
+  "t"   #'omp-sessions-switch-thinking
+  "M"   #'omp-sessions-switch-mode
   "g"   #'omp-sessions-refresh-list
   "q"   #'quit-window)
 
@@ -267,8 +269,8 @@ whether the session is idle or mid-turn."
 
 (defun omp-sessions--mode-line-status (session)
   "Return a mode line fragment for SESSION.
-Turn state first, then the model, so a busy session is obvious at a
-glance while the model stays visible for switching."
+Turn state first, then mode, model and cost, so a busy session is
+obvious at a glance and the rest stays visible while working."
   (when session
     (list " ["
           (propertize (omp-sessions--state session)
@@ -277,8 +279,16 @@ glance while the model stays visible for switching."
                               (omp-sessions--status-face
                                (omp-sessions-session-status session))))
           "]"
+          (when-let* ((mode (omp-sessions-config-value session "mode")))
+            (unless (equal mode "default")
+              (concat " " (propertize mode 'face 'font-lock-keyword-face))))
           (when-let* ((model (omp-sessions-model-label session)))
-            (concat " " (propertize model 'face 'font-lock-constant-face))))))
+            (concat " " (propertize model 'face 'font-lock-constant-face)))
+          (when-let* ((thinking (omp-sessions-config-value session "thinking")))
+            (unless (member thinking '("off" nil))
+              (concat "/" (propertize thinking 'face 'shadow))))
+          (when-let* ((cost (omp-sessions-session-cost session)))
+            (concat " " (propertize (format "$%.4f" cost) 'face 'shadow))))))
 
 ;;; Model and options
 
@@ -303,32 +313,50 @@ Returns the value string, completing over both the value and its label."
     ;; The candidate is "VALUE  LABEL", so take the value back off it.
     (car (split-string answer "  " t))))
 
+(defun omp-sessions--current-session ()
+  "Return the session in the current buffer, or signal a user error."
+  (or omp-sessions--session
+      (user-error "Not an omp session buffer")))
+
 ;;;###autoload
 (defun omp-sessions-switch-model (model)
   "Switch the current session's model to MODEL."
   (interactive
-   (list (let ((session (or omp-sessions--session
-                           (user-error "Not an omp session buffer"))))
-           (omp-sessions--read-option session "model" "Model: "))))
-  (let ((session (or omp-sessions--session
-                     (user-error "Not an omp session buffer"))))
-    (omp-sessions-set-config-option
-     session "model" model
-     (lambda (s)
-       (message "omp (%s) now using %s"
-                (omp-sessions--short-name s)
-                (or (omp-sessions-model-label s) "another model"))))))
+   (list (omp-sessions--read-option (omp-sessions--current-session)
+                                    "model" "Model: ")))
+  (omp-sessions-set-config-option
+   (omp-sessions--current-session) "model" model
+   (lambda (s)
+     (message "omp (%s) now using %s"
+              (omp-sessions--short-name s)
+              (or (omp-sessions-model-label s) "another model")))))
 
 ;;;###autoload
 (defun omp-sessions-switch-thinking (level)
   "Switch the current session's thinking level to LEVEL."
   (interactive
-   (list (let ((session (or omp-sessions--session
-                           (user-error "Not an omp session buffer"))))
-           (omp-sessions--read-option session "thinking" "Thinking: "))))
+   (list (omp-sessions--read-option (omp-sessions--current-session)
+                                    "thinking" "Thinking: ")))
   (omp-sessions-set-config-option
-   (or omp-sessions--session (user-error "Not an omp session buffer"))
-   "thinking" level))
+   (omp-sessions--current-session) "thinking" level
+   (lambda (s)
+     (message "omp (%s) thinking: %s"
+              (omp-sessions--short-name s)
+              (or (omp-sessions-config-value s "thinking") "?")))))
+
+;;;###autoload
+(defun omp-sessions-switch-mode (mode)
+  "Switch the current session's agent mode to MODE.
+`default' runs tools normally; `plan' drafts a plan first."
+  (interactive
+   (list (omp-sessions--read-option (omp-sessions--current-session)
+                                    "mode" "Mode: ")))
+  (omp-sessions-set-config-option
+   (omp-sessions--current-session) "mode" mode
+   (lambda (s)
+     (message "omp (%s) mode: %s"
+              (omp-sessions--short-name s)
+              (or (omp-sessions-config-value s "mode") "?")))))
 
 (defun omp-sessions--after-turn (session)
   "Refresh the sessions list after SESSION changes state."

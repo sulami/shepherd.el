@@ -276,6 +276,10 @@ OPTIONS is the `configOptions' array from `session/new' or
   "Return SESSION's current model value, or nil when unknown."
   (plist-get (omp-sessions-config-option session "model") :current))
 
+(defun omp-sessions-config-value (session id)
+  "Return SESSION's current value for config option ID, or nil."
+  (plist-get (omp-sessions-config-option session id) :current))
+
 (defun omp-sessions-model-label (session)
   "Return a short display name for SESSION's current model.
 Strips the provider prefix so the mode line stays readable."
@@ -295,12 +299,22 @@ CALLBACK is called with the session once the agent confirms."
      (value . ,value))
    (lambda (reply)
      (if-let* ((error (alist-get 'error reply)))
+         ;; Report and stop: running the callback would print a success
+         ;; message for a change the agent rejected.
          (message "omp-sessions: could not set %s: %s"
                   id (alist-get 'message error))
        (omp-sessions--store-config-options
-        session (alist-get 'configOptions (alist-get 'result reply))))
-     (omp-sessions--notify session)
-     (when callback (funcall callback session)))))
+        session (alist-get 'configOptions (alist-get 'result reply)))
+       (omp-sessions--notify session)
+       (when callback (funcall callback session))))))
+
+(defun omp-sessions--refresh-display (session)
+  "Redraw SESSION's mode line and its row in the sessions list.
+Cheaper than `omp-sessions--notify', which also runs the turn hook and
+would make a cost update look like a turn boundary."
+  (when (buffer-live-p (omp-sessions-session-buffer session))
+    (with-current-buffer (omp-sessions-session-buffer session)
+      (force-mode-line-update))))
 
 (defun omp-sessions--process-sentinel (session process event)
   "Mark SESSION as dead when PROCESS reports EVENT.
@@ -357,10 +371,18 @@ does not fight a reader who scrolled up."
         (omp-sessions--insert-transcript session
                                         (format "\n[tool] %s\n" title) 'font-lock-warning-face)))
      ((equal kind "usage_update")
+      ;; Cost grows during a turn, so this has to refresh the mode line
+      ;; rather than wait for the turn to end.
       (setf (omp-sessions-session-cost session)
             (alist-get 'amount (alist-get 'cost update))
             (omp-sessions-session-tokens session)
-            (alist-get 'used update)))
+            (alist-get 'used update))
+      (omp-sessions--refresh-display session))
+     ((equal kind "config_option_update")
+      ;; The agent changed its own options (model, thinking, mode) rather
+      ;; than being told to; the payload carries the full option set.
+      (omp-sessions--store-config-options
+       session (alist-get 'configOptions update)))
      ((equal kind "session_info_update")
       (let ((updated (alist-get 'updatedAt update)))
         (setf (omp-sessions-session-title session)

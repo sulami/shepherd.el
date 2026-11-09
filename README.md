@@ -25,11 +25,15 @@ inferred from files on disk.
 - `M-x omp-sessions-switch-model` changes the model for the current session,
   completing over the agent's own list.
 - `M-x omp-sessions-switch-thinking` does the same for the thinking level.
+- `M-x omp-sessions-switch-mode` switches between `default`, which runs tools,
+  and `plan`, which drafts a plan first.
 
 In the sessions list: `RET` opens a transcript, `k` stops a session, `g`
 refreshes.  In a transcript: `RET`/`i` sends a prompt, `m` switches the
-model, `q` buries it.  The mode line shows the turn state and the current
-model.
+model, `t` the thinking level, `M` the agent mode, `q` buries it.
+
+The mode line shows turn state, agent mode, model, thinking level and the
+session's cost, and stays live while a turn runs.
 
 Both modes use evil's Emacs state, so a global `evil-mode` does not
 shadow those keys.
@@ -77,7 +81,7 @@ sessions, so neither distinguishes busy from idle.
 ## Scope
 
 Prototype. It speaks ACP v1 over newline-delimited JSON-RPC on stdio, streams
-assistant text, thoughts, tool-call titles, usage and cost, and answers
-permission requests according to `omp-sessions-permission-action`. Not yet
-done: resuming existing sessions, editing transcripts, model/mode switching,
-and a text-property transcript rendering.
+assistant text, thoughts, tool-call titles, usage and cost, answers permission
+requests according to `omp-sessions-permission-action`, and reads and changes
+the agent's config options. Not yet done: resuming existing sessions, editing
+transcripts, and a text-property transcript rendering.
