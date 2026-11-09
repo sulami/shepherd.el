@@ -1,0 +1,348 @@
+;;; omp-sessions-core.el --- ACP process and session state  -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Robin Schroer
+
+;; Author: Robin Schroer <git@sulami.xyz>
+;; Keywords: tools, processes
+;; Package-Requires: ((emacs "29.1"))
+
+;; This file is not part of GNU Emacs.
+
+;;; Commentary:
+
+;; The protocol layer: one `omp acp' child process per session, spoken to
+;; over newline-delimited JSON-RPC on stdio.
+;;
+;; Two things here are load-bearing and were established by driving the real
+;; agent rather than by reading a spec:
+;;
+;; * omp frames messages as one JSON object per line.  There are no
+;;   Content-Length headers, so this is not LSP framing.
+;;
+;; * `session/prompt' *resolves* when the turn finishes, and only then.  Its
+;;   resolution carries `stopReason'.  So a turn is in flight exactly while a
+;;   prompt request is outstanding, and that request is the authoritative
+;;   mid-turn signal.  Nothing on disk can tell you this: the transcript file
+;;   is appended to while the turn runs, and the `.lock.os' files beside it
+;;   are left behind by finished sessions, so neither distinguishes a busy
+;;   session from an idle one.
+;;
+;; Notifications arrive with no id; responses carry the id we sent.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'json)
+
+(defgroup omp-sessions nil
+  "Run and observe omp sessions from Emacs."
+  :group 'tools
+  :prefix "omp-sessions-")
+
+(defcustom omp-sessions-executable nil
+  "Path to the omp executable.
+When nil, search `exec-path' and then the mise install location."
+  :type '(choice (const :tag "Find automatically" nil) file))
+
+(defcustom omp-sessions-extra-arguments nil
+  "Extra command line arguments passed before `acp'.
+Useful for `--profile' or `--model'."
+  :type '(repeat string))
+
+(defcustom omp-sessions-turn-hook nil
+  "Hook run whenever a session starts or finishes a turn.
+Each function receives the session struct and is called with the
+session's buffer current, so it can update faces or mode lines."
+  :type 'hook)
+
+(defconst omp-sessions--protocol-version 1
+  "ACP protocol version this client speaks.")
+
+(cl-defstruct (omp-sessions-session (:constructor omp-sessions-session--create))
+  "A single omp session driven by this Emacs."
+  (id nil)
+  (cwd nil)
+  (title nil)
+  (status 'starting)
+  (process nil)
+  (buffer nil)
+  (pending (make-hash-table :test #'eq)
+           :documentation "Request id -> (METHOD . callback).
+The callback is called with the whole response object.")
+  (next-id 0)
+  (buffer-fill nil)
+  (stderr "" :documentation "Recent stderr, for error reporting.")
+  (output "" :documentation "Partial assistant text of the current turn.")
+  (cost nil)
+  (tokens nil)
+  (last-error nil))
+
+(defvar omp-sessions--sessions nil
+  "All live sessions, newest last.")
+
+;;; Executable and process
+
+(defun omp-sessions--executable-file-p (path)
+  (and path (file-regular-p path) (file-executable-p path)))
+
+(defun omp-sessions-executable ()
+  "Return the omp executable to run, or signal an error.
+Commands hold `exec-path' from startup, which for a GUI Emacs is not the
+user's shell path, so the mise install location is checked explicitly."
+  (or (and omp-sessions-executable
+           (omp-sessions--executable-file-p omp-sessions-executable)
+           omp-sessions-executable)
+      (cl-loop for dir in (exec-path)
+               for candidate = (expand-file-name "omp" dir)
+               when (omp-sessions--executable-file-p candidate)
+               return candidate)
+      (let ((candidate (expand-file-name
+                        "~/.local/share/mise/installs/github-can1357-oh-my-pi/latest/omp")))
+        (and (omp-sessions--executable-file-p candidate) candidate))
+      (user-error "Could not find an executable omp; set `omp-sessions-executable'")))
+
+(defun omp-sessions--process-filter (session chunk)
+  "Handle CHUNK of output from SESSION's process.
+omp writes one JSON object per line, so partial lines are buffered."
+  (setf (omp-sessions-session-buffer-fill session)
+        (concat (or (omp-sessions-session-buffer-fill session) "") chunk))
+  (let ((fill (omp-sessions-session-buffer-fill session))
+        (start 0))
+    (while (string-match "\n" fill start)
+      (let ((line (substring fill start (match-beginning 0))))
+        (setq start (match-end 0))
+        (unless (string-empty-p (string-trim line))
+          (omp-sessions--handle-line session line)))
+      (setf (omp-sessions-session-buffer-fill session) (substring fill start)))))
+
+(defun omp-sessions--handle-line (session line)
+  "Dispatch one JSON LINE from SESSION."
+  (let* ((message (condition-case err
+                      (json-parse-string line :object-type 'alist
+                                              :null-object nil
+                                              :false-object nil)
+                    (error
+                     ;; A malformed line is not worth killing the session
+                     ;; over: omp sometimes writes diagnostics to stdout.
+                     (message "omp-sessions: unparsable line: %S" err)
+                     nil))))
+    (when (alist-get 'method message)
+      (omp-sessions--handle-notification session message))
+    (when-let* ((id (alist-get 'id message)))
+      (omp-sessions--handle-response session id message))))
+
+(defun omp-sessions--handle-response (session id message)
+  "Resolve SESSION's pending request ID with MESSAGE."
+  (let ((entry (gethash id (omp-sessions-session-pending session))))
+    (when entry
+      (remhash id (omp-sessions-session-pending session))
+      (funcall (cdr entry) message))))
+
+(defun omp-sessions--handle-notification (session message)
+  "Apply notification MESSAGE to SESSION."
+  (let* ((method (alist-get 'method message))
+         (params (alist-get 'params message)))
+    (cond
+     ;; The agent asking permission would block the turn forever if ignored,
+     ;; so answer the way a headless client must: allow nothing implicitly.
+     ((string= method "session/request_permission")
+      (omp-sessions--answer-permission session params))
+     ((string= method "session/update")
+      (omp-sessions--apply-update session (alist-get 'update params)))
+     (t nil))))
+
+(defun omp-sessions--answer-permission (session params)
+  "Deny the permission request in PARAMS for SESSION.
+A prototype must not silently approve edits on the user's behalf."
+  (let ((id (alist-get 'id params)))
+    (ignore session)
+    (when id
+      (omp-sessions--send-raw
+       session `((jsonrpc . "2.0")
+                 (id . ,id)
+                 (result . ((outcome . ((outcome . "cancelled"))))))))))
+
+(defun omp-sessions--insert-transcript (session text &optional face)
+  "Append TEXT to SESSION's transcript buffer, in FACE when given.
+Keeps point at the end when it was already there, so streaming output
+does not fight a reader who scrolled up."
+  (let ((buffer (omp-sessions-session-buffer session)))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (let ((inhibit-read-only t)
+              (at-end (= (point) (point-max))))
+          (save-excursion
+            (goto-char (point-max))
+            (insert (if face (propertize text 'face face) text)))
+          (when at-end (goto-char (point-max))))))))
+
+(defun omp-sessions--apply-update (session update)
+  "Fold UPDATE into SESSION's stream state."
+  (let ((kind (alist-get 'sessionUpdate update)))
+    (cond
+     ((equal kind "agent_message_chunk")
+      (let* ((content (alist-get 'content update))
+             (text (alist-get 'text content)))
+        (when text
+          (setf (omp-sessions-session-output session)
+                (concat (or (omp-sessions-session-output session) "") text))
+          (omp-sessions--insert-transcript session text))))
+     ((equal kind "agent_thought_chunk")
+      (let* ((content (alist-get 'content update))
+             (text (alist-get 'text content)))
+        (when text (omp-sessions--insert-transcript session text 'shadow))))
+     ((equal kind "tool_call")
+      (let ((title (or (alist-get 'title update) "tool")))
+        (omp-sessions--insert-transcript session
+                                        (format "\n[tool] %s\n" title) 'font-lock-warning-face)))
+     ((equal kind "usage_update")
+      (setf (omp-sessions-session-cost session)
+            (alist-get 'amount (alist-get 'cost update))
+            (omp-sessions-session-tokens session)
+            (alist-get 'used update)))
+     ((equal kind "session_info_update")
+      (let ((updated (alist-get 'updatedAt update)))
+        (setf (omp-sessions-session-title session)
+              (or (omp-sessions-session-title session)
+                  (when updated "")))))
+     (t nil))))
+
+(defun omp-sessions--send-raw (session object)
+  "Write OBJECT to SESSION's process as one JSON line."
+  (let ((process (omp-sessions-session-process session)))
+    (when (process-live-p process)
+      (condition-case err
+          (process-send-string process (concat (json-serialize object) "\n"))
+        (error (message "omp-sessions: send failed: %S" err))))))
+
+(defun omp-sessions--request (session method params &optional callback)
+  "Send request METHOD with PARAMS to SESSION, calling CALLBACK with the reply."
+  (let ((id (cl-incf (omp-sessions-session-next-id session))))
+    (puthash id (cons method (or callback #'ignore))
+             (omp-sessions-session-pending session))
+    (omp-sessions--send-raw
+     session `((jsonrpc . "2.0")
+               (id . ,id)
+               (method . ,method)
+               (params . ,params)))
+    id))
+
+;;; Session lifecycle
+
+(defun omp-sessions-start (directory &optional callback)
+  "Start a new omp session in DIRECTORY.
+CALLBACK is called with the session once it is ready to take a prompt."
+  (let* ((default-directory (file-name-as-directory (expand-file-name directory)))
+         (session (omp-sessions-session--create :cwd default-directory
+                                                :status 'starting))
+         (name (format "omp:%s" (file-name-nondirectory
+                                 (directory-file-name default-directory))))
+         (process (make-process
+                   :name name
+                   :buffer (generate-new-buffer (format " *%s*" name))
+                   :command (append (list (omp-sessions-executable))
+                                    omp-sessions-extra-arguments
+                                    (list "acp"))
+                   :coding 'utf-8-unix
+                   :noquery t
+                   :connection-type 'pipe
+                   :filter (lambda (_proc chunk)
+                             (omp-sessions--process-filter session chunk))
+                   :stderr (make-pipe-process
+                            :name (format "%s-stderr" name)
+                            :noquery t
+                            :filter (lambda (_proc chunk)
+                                      (setf (omp-sessions-session-stderr session)
+                                            (substring
+                                             (concat (omp-sessions-session-stderr session)
+                                                     chunk)
+                                             -4000)))))))
+    (setf (omp-sessions-session-process session) process
+          (omp-sessions-session-buffer session) (process-buffer process))
+    (push session omp-sessions--sessions)
+    (omp-sessions--request
+     session "initialize"
+     `((protocolVersion . ,omp-sessions--protocol-version)
+       (clientInfo . ((name . "omp-sessions")
+                      (version . "0.1.0"))))
+     (lambda (reply)
+       (if-let* ((error (alist-get 'error reply)))
+           (progn
+             (setf (omp-sessions-session-status session) 'error
+                   (omp-sessions-session-last-error session)
+                   (alist-get 'message error))
+             (omp-sessions--notify session))
+         (omp-sessions--create-session session callback))))
+    session))
+
+(defun omp-sessions--create-session (session callback)
+  "Ask the agent for a session id for SESSION, then call CALLBACK."
+  (omp-sessions--request
+   session "session/new"
+   `((cwd . ,(omp-sessions-session-cwd session))
+     (mcpServers . []))
+   (lambda (reply)
+     (cond
+      ((alist-get 'error reply)
+       (setf (omp-sessions-session-status session) 'error
+             (omp-sessions-session-last-error session)
+             (alist-get 'message (alist-get 'error reply)))
+       (omp-sessions--notify session))
+      (t
+       (setf (omp-sessions-session-id session)
+             (alist-get 'sessionId (alist-get 'result reply))
+             (omp-sessions-session-status session) 'idle)
+       (omp-sessions--notify session)
+       (when callback (funcall callback session)))))))
+
+(defun omp-sessions-busy-p (session)
+  "Return non-nil when SESSION is mid-turn.
+A prompt request is in flight exactly while a turn runs; see the file
+commentary for why no file-based signal is trustworthy."
+  (cl-some (lambda (entry) (string= (car entry) "session/prompt"))
+           (let (methods)
+             (maphash (lambda (_id pair) (push pair methods))
+                      (omp-sessions-session-pending session))
+             methods)))
+
+(defun omp-sessions-send-prompt (session text &optional callback)
+  "Send TEXT as the next prompt to SESSION.
+CALLBACK is called with the session when the turn ends."
+  (unless (eq (omp-sessions-session-status session) 'idle)
+    (user-error "Session is not ready (status: %s)"
+                (omp-sessions-session-status session)))
+  (setf (omp-sessions-session-output session) ""
+        (omp-sessions-session-status session) 'busy)
+  (omp-sessions--notify session)
+  (omp-sessions--request
+   session "session/prompt"
+   `((sessionId . ,(omp-sessions-session-id session))
+     (prompt . [((type . "text") (text . ,text))]))
+   (lambda (reply)
+     (cond
+      ((alist-get 'error reply)
+       (setf (omp-sessions-session-status session) 'error
+             (omp-sessions-session-last-error session)
+             (alist-get 'message (alist-get 'error reply))))
+      (t
+       (setf (omp-sessions-session-status session) 'idle)))
+     (omp-sessions--notify session)
+     (when callback (funcall callback session)))))
+
+(defun omp-sessions-stop (session)
+  "Stop SESSION's process and drop it from the list."
+  (when-let* ((process (omp-sessions-session-process session)))
+    (when (process-live-p process)
+      (delete-process process)))
+  (setq omp-sessions--sessions
+        (delq session omp-sessions--sessions))
+  (omp-sessions--notify session))
+
+(defun omp-sessions--notify (session)
+  "Run `omp-sessions-turn-hook' for SESSION, with its buffer current."
+  (when (buffer-live-p (omp-sessions-session-buffer session))
+    (with-current-buffer (omp-sessions-session-buffer session)
+      (run-hook-with-args 'omp-sessions-turn-hook session))))
+
+(provide 'omp-sessions-core)
+;;; omp-sessions-core.el ends here

@@ -1,0 +1,263 @@
+;;; omp-sessions.el --- Run and observe omp sessions from Emacs  -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Robin Schroer
+
+;; Author: Robin Schroer <git@sulami.xyz>
+;; Version: 0.1.0
+;; Package-Requires: ((emacs "29.1"))
+;; Keywords: tools, processes
+;; URL: https://codeberg.org/sulami/omp-sessions
+
+;; This file is not part of GNU Emacs.
+
+;;; Commentary:
+
+;; A small, project-aware client for omp (the agent harness), in the spirit
+;; of Zen: start sessions in project roots, talk to them from a buffer, and
+;; keep a single list of what is running and which session is mid-turn.
+;;
+;; Emacs owns the child process, so turn state is exact rather than guessed.
+;; Entry points:
+;;
+;;   M-x omp-sessions-new        start a session in the project root
+;;   M-x omp-sessions-list       show every session and its turn state
+;;   M-x omp-sessions-send       prompt the session at point
+;;
+;; The session buffer is a `fundamental-mode' transcript with a mode line
+;; indicator; the list buffer refreshes on every turn boundary.
+
+;;; Code:
+
+(require 'omp-sessions-core)
+(require 'project)
+(require 'cl-lib)
+
+(defgroup omp-sessions nil
+  "Run and observe omp sessions from Emacs."
+  :group 'tools
+  :prefix "omp-sessions-")
+
+(defcustom omp-sessions-transcript-fringe t
+  "Non-nil to keep the transcript read-only."
+  :type 'boolean)
+
+(defvar-local omp-sessions--session nil
+  "The session struct a transcript buffer displays.")
+
+(defface omp-sessions-busy
+  '((t :inherit warning))
+  "Face for a session that is mid-turn.")
+
+(defface omp-sessions-idle
+  '((t :inherit success))
+  "Face for a session waiting for input.")
+
+(defface omp-sessions-error
+  '((t :inherit error))
+  "Face for a session that failed.")
+
+;;; Transcript buffers
+
+(defun omp-sessions--status-face (status)
+  "Face for STATUS."
+  (pcase status
+    ('busy 'omp-sessions-busy)
+    ('idle 'omp-sessions-idle)
+    ('error 'omp-sessions-error)
+    (_ 'shadow)))
+
+(defun omp-sessions--open-transcript (session)
+  "Display SESSION's transcript buffer."
+  (let ((buffer (omp-sessions-session-buffer session)))
+    (with-current-buffer buffer
+      (fundamental-mode)
+      (setq-local omp-sessions--session session)
+      (setq-local mode-line-process
+                  '(:eval (omp-sessions--mode-line-status omp-sessions--session)))
+      (when omp-sessions-transcript-fringe
+        (setq buffer-read-only t)))
+    (pop-to-buffer buffer)))
+
+;;; Turns
+
+(defun omp-sessions-send (text)
+  "Send TEXT to the session in the current transcript buffer."
+  (interactive "sPrompt: ")
+  (let ((session (or omp-sessions--session
+                     (user-error "Not an omp session buffer"))))
+    (omp-sessions-send-prompt session text)
+    (with-current-buffer (omp-sessions-session-buffer session)
+      (omp-sessions--insert-transcript
+       session (format "\n> %s\n\n" text) 'font-lock-comment-face))))
+
+;;; Starting sessions
+
+(defun omp-sessions-project-root (&optional directory)
+  "Return the project root for DIRECTORY, or DIRECTORY itself."
+  (let ((default-directory (or directory default-directory)))
+    (if-let* ((project (project-current)))
+        (project-root project)
+      (expand-file-name default-directory))))
+
+;;;###autoload
+(defun omp-sessions-new (&optional directory)
+  "Start an omp session in DIRECTORY, defaulting to the project root."
+  (interactive)
+  (let* ((root (omp-sessions-project-root directory))
+         (session (omp-sessions-start root)))
+    (message "Starting omp in %s…" root)
+    (omp-sessions--open-transcript session)))
+
+;;;###autoload
+(defun omp-sessions-list ()
+  "Show a list of running omp sessions."
+  (interactive)
+  (let ((buffer (get-buffer-create "*omp sessions*")))
+    (with-current-buffer buffer
+      (omp-sessions-list-mode)
+      (omp-sessions-list--refresh))
+    (pop-to-buffer buffer)))
+
+;;;###autoload
+(defun omp-sessions-send-to-project (prompt)
+  "Start a session in the project root and send PROMPT to it."
+  (interactive "sPrompt: ")
+  (let ((root (omp-sessions-project-root)))
+    (message "Starting omp in %s…" root)
+    (omp-sessions-start
+     root
+     (lambda (ready)
+       (omp-sessions-send-prompt ready prompt)))))
+
+;;; Sessions list
+
+(defvar-keymap omp-sessions-list-mode-map
+  :doc "Keymap for `omp-sessions-list-mode'."
+  "RET" #'omp-sessions-list-visit
+  "o"   #'omp-sessions-list-visit
+  "n"   #'next-line
+  "p"   #'previous-line
+  "g"   #'omp-sessions-list--refresh
+  "k"   #'omp-sessions-list-kill
+  "s"   #'omp-sessions-list-send)
+
+(define-derived-mode omp-sessions-list-mode special-mode "omp-sessions"
+  "Major mode for listing omp sessions."
+  (setq-local truncate-lines t)
+  (setq-local revert-buffer-function
+              (lambda (&rest _) (omp-sessions-list--refresh))))
+
+(defun omp-sessions-list--entries ()
+  "Return sessions, busy ones first, then by most recent."
+  (sort (copy-sequence omp-sessions--sessions)
+        (lambda (a b)
+          (let ((ab (omp-sessions-busy-p a))
+                (bb (omp-sessions-busy-p b)))
+            (cond ((and ab (not bb)) t)
+                  ((and bb (not ab)) nil)
+                  (t (string> (omp-sessions-session-cwd a)
+                              (omp-sessions-session-cwd b))))))))
+
+(defun omp-sessions--state (session)
+  "Return the display state string for SESSION."
+  (cond
+   ((omp-sessions-busy-p session) "running")
+   (t (pcase (omp-sessions-session-status session)
+        ('starting "starting")
+        ('idle "idle")
+        ('error "error")
+        (_ (format "%s" (omp-sessions-session-status session)))))))
+
+(defun omp-sessions-list--refresh ()
+  "Redraw the sessions list."
+  (let ((inhibit-read-only t)
+        (point-at-entry (get-text-property (point) 'omp-sessions-session)))
+    (erase-buffer)
+    (insert (propertize "omp sessions\n\n" 'face 'bold))
+    (let ((entries (omp-sessions-list--entries)))
+      (if (not entries)
+          (insert "No sessions.  Start one with M-x omp-sessions-new.\n")
+        (dolist (session entries)
+          (let ((start (point)))
+            (insert (propertize (format "%-9s" (omp-sessions--state session))
+                                'face (if (omp-sessions-busy-p session)
+                                          'omp-sessions-busy
+                                        (omp-sessions--status-face
+                                         (omp-sessions-session-status session))))
+                    " "
+                    (propertize (abbreviate-file-name
+                                 (directory-file-name
+                                  (omp-sessions-session-cwd session)))
+                                'face 'default)
+                    (if-let* ((cost (omp-sessions-session-cost session)))
+                        (propertize (format "  $%.4f" cost) 'face 'shadow)
+                      "")
+                    "\n")
+            (put-text-property start (point) 'omp-sessions-session session)))))
+    (goto-char (point-min))
+    (when point-at-entry
+      (omp-sessions-list--goto-session point-at-entry))))
+
+(defun omp-sessions-list--goto-session (session)
+  "Move point to SESSION's line, if present."
+  (goto-char (point-min))
+  (let ((found nil))
+    (while (and (not found) (not (eobp)))
+      (if (eq (get-text-property (point) 'omp-sessions-session) session)
+          (setq found t)
+        (forward-line 1)))
+    (unless found (goto-char (point-min)))))
+
+(defun omp-sessions-list--session-at-point ()
+  "Return the session on the current line."
+  (or (get-text-property (point) 'omp-sessions-session)
+      (user-error "No session on this line")))
+
+(defun omp-sessions-list-visit ()
+  "Open the transcript for the session at point."
+  (interactive)
+  (omp-sessions--open-transcript (omp-sessions-list--session-at-point)))
+
+(defun omp-sessions-list-kill ()
+  "Stop the session at point."
+  (interactive)
+  (let ((session (omp-sessions-list--session-at-point)))
+    (when (yes-or-no-p (format "Stop session in %s? "
+                               (omp-sessions-session-cwd session)))
+      (omp-sessions-stop session)
+      (omp-sessions-list--refresh))))
+
+(defun omp-sessions-list-send (text)
+  "Send TEXT to the session at point."
+  (interactive "sPrompt: ")
+  (omp-sessions-send-prompt (omp-sessions-list--session-at-point) text)
+  (omp-sessions-list--refresh))
+
+;;; Mode line
+
+(defun omp-sessions--mode-line-status (session)
+  "Return a mode line fragment for SESSION."
+  (when session
+    (list " ["
+          (propertize (omp-sessions--state session)
+                      'face (if (omp-sessions-busy-p session)
+                                'omp-sessions-busy
+                              (omp-sessions--status-face
+                               (omp-sessions-session-status session))))
+          "]")))
+
+(defun omp-sessions--after-turn (session)
+  "Refresh the sessions list after SESSION changes state."
+  (when-let* ((buffer (get-buffer "*omp sessions*")))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (when (derived-mode-p 'omp-sessions-list-mode)
+          (omp-sessions-list--refresh)))))
+  (when (buffer-live-p (omp-sessions-session-buffer session))
+    (with-current-buffer (omp-sessions-session-buffer session)
+      (force-mode-line-update))))
+
+(add-hook 'omp-sessions-turn-hook #'omp-sessions--after-turn)
+
+(provide 'omp-sessions)
+;;; omp-sessions.el ends here
