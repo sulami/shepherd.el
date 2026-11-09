@@ -13,6 +13,21 @@ Where Zen had to *build* a widget, Emacs usually already has one.
 Sections marked **Verified** were checked against a live `omp acp` process while
 writing this document; the rest come from the session transcript.
 
+**Source of the transcript.** The chat is `"Zen RepRap"`, chat id 5 in
+`~/Library/Application Support/Zen/workspace-3652ab8f4200b029/metadata.json`,
+whose `session_id` is `01a1ab56-91a9-75c0-8f0c-edce4a272ef6`. The authoritative
+transcript is omp's own store at
+`~/.omp/agent/sessions/-src-zen/2026-11-05T10-52-19-753Z_01a1ab56-….jsonl`
+(17 MB, 61 user messages). Zen's `journal.jsonl` is a delta journal beside it and
+holds 56 of those; the three extra in omp's file are load-test prompts
+("Run: echo one…", "Count slowly from 1 to 40", "Write out the numbers 1 to 30")
+with no requirements in them, so either source works but the jsonl is the
+complete one.
+
+Where the assistant's own claims in that chat were later retracted within the
+same conversation, this document prefers the final statement or, better, the
+code in `~/src/zen/src/`.
+
 ---
 
 ## 1. What the tool is
@@ -46,14 +61,33 @@ constraint the user actually stated.
 | Requirement | Notes from the session |
 |---|---|
 | Syntax highlighting for execute tool calls tagged with a language | omp titles eval cells `[py] caption\ncode`. Must not fire on non-execute rows whose title begins `[word]`, and must not treat `[1, 2],` as a language tag. |
-| Execute tool output shown inline | Small scrollable area that scrolls with the content and collapses with the rest of the execute block. |
+| Execute tool output shown inline | Scrollable area that moves with the content and collapses with the execute block. |
 | **If there is output, always collapse** | "If the command is short enough, it doesn't collapse, but then shows the output. If there's output, we should always collapse, as that's more than one line in total then." |
-| Inner scrolling must not scroll the transcript | Applies to both execute output and edit diffs. |
-| Scroll bars on inner windows | Show them; they must not be sticky to the content (they scrolled out of view). |
+| Inner content scrolls independently of the transcript | Applies to execute output and edit diffs. |
+| Scroll bars where content scrolls | Must not be sticky to the content. |
 | Copy images from output | Right-click context menu in Zen. |
 | Restyle user prompts | "They're really ugly… continue emulating the JetBrains style, making sure they're easily recognizable." |
-| Narrower, centred content | Terminal output, diffs and code blocks "a touch narrower, maybe 10–20%", all horizontally centred; question UI compact, not full width, slightly smaller font. |
+| Narrower, centred content | Terminal output, diffs and code blocks "a touch narrower, maybe 10–20%", horizontally centred; question UI compact, not full width, slightly smaller font. |
 | Colour discipline | Reasoning in a non-foreground colour (grey); prompts must stand out. |
+
+### Not requirements — GPUI pain that Emacs does not have
+
+Most of the scrolling work in the session was fixing problems that exist only
+because Zen paints its own frames. Listing them as requirements for the Emacs
+tool would invent work. They do not carry over, and the reason is worth stating
+so nobody re-derives it:
+
+| Zen problem | Why it does not apply in Emacs |
+|---|---|
+| Scrolling/typing in a large transcript burned a full CPU | Emacs redraws the visible window with jit-lock; there is no full-frame rebuild per event. |
+| Custom scrollbar with tick marks, sticky to content | `scroll-bar-mode` overlay scrollbars are the platform's; movement is the window's job. |
+| Scroll wheel dead until dislodged; cannot reach the bottom | Buffer point motion and `scroll-conservatively`/`recenter` semantics, not manual offset arithmetic. |
+| Height miscalculated because rows are lazily measured | Text in a buffer has a definite height; nothing is "measured later". |
+| Auto-follow breaks after late row growth | `window-point` insertion type plus `recenter` at the tail; see `FollowMode` in Zen, but in Emacs it is `(set-window-point …)` on new output. |
+| Lazy-loading the transcript top | Not needed; a 25k-line buffer renders fine and `session/load` replay is ~1.7 s. |
+| Window title centring around the traffic lights | `frame-title-format`, and on macOS the title bar is the system's. |
+| Right sidebar resize via drag | `window-resize`/`enlarge-window`, or just let the user split as they like. |
+| Per-frame cost accounting | Mode line `:eval` recomputed on redisplay only. |
 
 ### Attention and the sessions list
 
@@ -220,34 +254,75 @@ permission handling, model/mode/thinking switching, resume with replay.
 
 ### Step 1 — session list as a real Emacs list
 
-Replace the bespoke `*omp sessions*` rendering with `tabulated-list-mode`.
+Two frameworks fit and they are **not** composable: `tabulated-list-mode` gives
+you columns and sorting but has no collapsible groups, while `magit-section`
+gives collapsible group headings but makes you align columns by hand. Pick one.
+
+**Recommendation: `magit-section`.** The grouping is the requirement — attention
+first, then day buckets, collapsible — and the column set is small and fixed, so
+manual alignment is a few `format` calls. Note that `magit-section` also brings
+the `TAB`/`S-TAB` bindings and section visiting that users already know from
+magit.
+
+If collapsing turns out not to matter, `tabulated-list-mode` is the lazier
+option: emit the group names as non-selectable heading rows and rely on sorting.
+Do not try to have both.
 
 - Columns: state, directory, title or id, model, cost, elapsed.
 - Sort: attention first (a pending permission or question), then
   `last-activity` descending, then id for determinism.
-- Day grouping: use `magit-section` sections (`Needs attention`, `Today`,
-  `Yesterday`, weekday names, `Previous 30 days`, `Older`) so they collapse.
+- Groups: `Needs attention`, `Today`, `Yesterday`, weekday names for days 2–6,
+  `Previous 30 days`, `Older`. Retired sessions park in their own section
+  rather than by day — Zen's choice, with that tradeoff stated.
 - `RET` opens, `k` stops, `g` reverts, `r` resumes.
 - Stamp `last-activity` when a prompt is submitted and when the agent writes,
   never on draft typing — that would shuffle rows under the cursor.
+- A new session must land in `Today`, not `Older`; Zen shipped that bug once.
 
 Verify: start two sessions, prompt one, and confirm it sorts to the top and the
 other stays put; kill a session and confirm the row disappears.
 
-### Step 2 — diffs through magit, not bespoke rendering
+### Step 2 — edit diffs: two distinct things, not one
 
-This is the payoff of porting. Edit tool calls carry ACP `Diff` content blocks.
+An edit arrives as an ACP content block that is a **whole-file snapshot**, not a
+patch (verified on the wire and in Zen's `FileDiff`):
 
-- Render the tool row collapsed by default.
-- `RET` on the row opens the diff: materialise it with `diff-mode` in a
-  dedicated buffer (side window), so `diff-apply-hunk`, `diff-refine-hunk`,
-  and reverse-application all work for free.
-- Offer `magit-status` on the project root from the same key map.
-- Copy the `locations` paths into `next-error`-style navigation so `M-.` jumps
-  to the edited line.
+```json
+{"type": "diff", "path": "/tmp/a.txt", "oldText": "one\ntwo\n", "newText": "one\nTHREE\n"}
+```
 
-Verify: make the agent edit a file, open the diff, apply a hunk, and confirm the
-file changed exactly as previewed.
+`oldText` is absent for a new file. ACP replaces a tool's content collection on
+every update, so the newest pair describes the file as it stands.
+
+**This package currently drops those blocks**: `omp-sessions--apply-update` only
+collects blocks whose `type` is `"content"` with a `"text"` payload. Wiring them
+up is step one.
+
+Then keep two views apart — they answer different questions:
+
+1. **What the agent claimed it did.** Render the reported snapshot in a
+   `*omp-diff*` buffer with `diff-no-select` (it takes two buffers, so write
+   `oldText`/`newText` into temp buffers first) or `diff-mode` over a
+   synthesised unified diff. This works for new files, for non-git trees, and for
+   paths outside any repo. `diff-mode` gives `diff-apply-hunk` and
+   `diff-refine-hunk` for free; `smerge` is available if conflict markers appear.
+2. **What is actually on disk.** `magit-status` on the project root. This is
+   authoritative and shows everything else in the tree, but it **cannot** show a
+   diff that exists only in the protocol payload — an edit the agent reported but
+   the working tree does not contain is invisible to magit.
+
+So: `RET` on a tool row opens the reported snapshot; a separate key opens
+`magit-status` for the real repo state. Do not present the snapshot as if it were
+the repo's diff, and do not expect magit to cover the protocol-only case.
+
+- Render the tool row collapsed by default; if there is any output or diff, it
+  collapses (Zen's rule: more than one line means collapse).
+- Use `locations` for `next-error`-style navigation so `M-.` reaches the line.
+
+Verify: make the agent edit a file, open the reported snapshot, and compare it
+with `magit-status`; then revert the file on disk and confirm the snapshot still
+shows the agent's claimed edit while magit shows none. That divergence is the
+whole reason for two views.
 
 ### Step 3 — minibuffer-first input and slash completion
 
@@ -262,13 +337,19 @@ text and confirm it does not.
 
 ### Step 4 — steering queue
 
-ACP has no steering. A second `session/prompt` during a turn makes omp **cancel
-the running turn and start over** (verified against the live server). So the
-queue is client-side and single-slot: exactly one prompt waits.
+ACP has no steering. Zen states it plainly (`src/app.rs:543-549`):
 
-- Submitting while a turn runs stores the text as `queued_steer` and shows it in
-  the prompt area marked pending — not sent.
-- When the turn ends and the session is `Ready`, flush it as the next prompt.
+> ACP has no steering: a second `session/prompt` during a turn makes omp cancel
+> that turn and start over (verified against the live server), so "steering"
+> cannot be forwarded mid-turn. The text is held here instead and sent as soon
+> as the turn ends, which is what omp's own queue does one layer down.
+
+So the queue is client-side and single-slot (`queued_steer: Option<SharedString>`):
+exactly one prompt waits, and it flushes on `TurnFinished`, not on any timer.
+
+- Submitting while a turn runs stores the text and shows it in the prompt area
+  marked pending — not sent.
+- On `TurnFinished`, if the session is `Ready`, flush it as the next prompt.
 - Abort recalls it into the prompt buffer for editing instead of sending.
 
 Verify: send a prompt mid-turn, abort it, edit it, and confirm only the edited
@@ -280,6 +361,18 @@ rather than cancelling the current one.
 **Not from ACP plan updates.** omp emits none. The plan is the prose output of
 the `todo` tool, which rewrites the whole list on every call, so the **newest**
 todo row's output is the current plan and a chat with no todo calls has none.
+
+**Which field carries it (measured, not assumed).** Every todo frame in a real
+turn arrived with `status: "completed"` and one `content` block of
+`{type: "content", content: {type: "text", text: "…"}}`, with the plan text in
+that block; `rawOutput` was also present with the same text under
+`rawOutput.content`. So the existing `completed`/`failed` gate in
+`omp-sessions--apply-update` does **not** drop plan output — but do not rely on
+that: read the plan by sniffing the text (`looks_like_plan` below) from whatever
+frames arrive, and if a future omp version only sends `in_progress` frames, take
+the text from `rawOutput.content` rather than loosening the gate that prevents
+tool-output duplication. Verifying which of the two is populated is a one-line
+check when you implement it.
 
 Real output, captured from a live turn:
 
@@ -359,7 +452,58 @@ session; they must match exactly.
 
 ---
 
-## 7. Open questions
+## 7. What actually shipped in Zen
+
+The requirements above are what was *asked for*; this is what exists at `HEAD` of
+`~/src/zen`, which is the more reliable baseline for a port.
+
+| Module | Lines | What it covers |
+|---|---|---|
+| `app.rs` | 6068 | UI, event loop, config options, permission prompts |
+| `store.rs` | 2204 | Chats, metadata snapshots, `last_activity`, `usage` |
+| `sessions.rs` | 2190 | Sidebar grouping, sections, `format_elapsed` |
+| `conversation.rs` | 1869 | Transcript model, `parse_plan`, `FileDiff`, replay |
+| `highlight.rs` | 994 | `[lang] caption` cell splitting, tree-sitter spans |
+| `budget.rs` | 848 | Budget polling |
+| `costs.rs` | 747 | Incremental session-file tail, cost split |
+| `agent.rs` | 733 | ACP process, session lifecycle, resume |
+| `interaction.rs` | 661 | Permission/question UI state |
+| `diff.rs` | 507 | Side-by-side rows from `oldText`/`newText` snapshots |
+| `title.rs` | 380 | Chat title generation |
+| `main.rs` | 91 | Entry point |
+
+**Corrections worth carrying**, since mid-chat claims were later retracted:
+
+- Cost split *is* derivable from omp's session directory, and `costs.rs`
+  implements it — reconcile against the ACP total before showing it.
+- The incremental reader's real figures are **303 ms once, then 746 µs per
+  append**; an earlier "277 ms → 264 µs" was measured on a static file and
+  proved nothing about the append path.
+- Compaction and notice updates: omp does not emit them. The capability-gate
+  explanation was unsound, and the conclusion was later restored on different
+  evidence (no constructor in the adapter).
+
+**Styling and interaction conventions** — the part a port must reproduce in
+Emacs terms rather than pixels:
+
+- Tinted blocks over bordered cards; selection and emphasis by blue tint, not
+  border, because a transcript is mostly monospace text and borders compete.
+- Dense, quiet chrome; a prompt row, a tool row and a reasoning row must be
+  distinguishable at a glance by fill, edge and label.
+- Follow the transcript tail as a *layout state*, re-applied each pass, never a
+  one-shot jump — late height growth otherwise leaves the view short.
+- Scrollbars always present so they can be grabbed.
+- JetBrains `expUI` light palette with a mapped dark counterpart.
+- Collapse anything with more than one line of output.
+
+In Emacs these become: faces (`omp-sessions-prompt`, `omp-sessions-reasoning`),
+`invisible` text properties for folding, `window-point` insertion plus
+`recenter` for following, and `scroll-bar-mode` — all already implemented in
+this package.
+
+---
+
+## 8. Open questions
 
 1. **Retired chats**: park them in their own section (as Zen does) or file them
    by day? Zen chose parking and flagged the tradeoff.
