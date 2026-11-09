@@ -216,11 +216,17 @@ Sections (reasoning, response, tool calls) fold with \\[omp-sessions-toggle-fold
 ;;; Starting sessions
 
 (defun omp-sessions-project-root (&optional directory)
-  "Return the project root for DIRECTORY, or DIRECTORY itself."
+  "Return the project root for DIRECTORY, or DIRECTORY itself.
+
+Prefers projectile when it is loaded, since that is where the user's
+real project list lives; falls back to `project-current' and then to the
+directory itself, so the package works without either."
   (let ((default-directory (or directory default-directory)))
-    (if-let* ((project (project-current)))
-        (project-root project)
-      (expand-file-name default-directory))))
+    (cond
+     ((and (fboundp 'projectile-project-root)
+           (ignore-errors (projectile-project-root))))
+     ((project-current) (project-root (project-current)))
+     (t (expand-file-name default-directory)))))
 
 ;;;###autoload
 (defun omp-sessions-new (&optional directory)
@@ -230,6 +236,18 @@ Sections (reasoning, response, tool calls) fold with \\[omp-sessions-toggle-fold
          (session (omp-sessions-start root)))
     (message "Starting omp in %s…" root)
     (omp-sessions--open-transcript session)))
+
+;;;###autoload
+(defun omp-sessions-new-project (project)
+  "Start a session in PROJECT, chosen from projectile's known projects."
+  (interactive
+   (list (let ((choices (and (fboundp 'projectile-known-projects)
+                             (projectile-known-projects))))
+           (unless choices
+             (user-error "Projectile has no known projects"))
+           (completing-read "omp in project: "
+                            (mapcar #'abbreviate-file-name choices) nil t))))
+  (omp-sessions-new (expand-file-name project)))
 
 ;;;###autoload
 (defun omp-sessions-list ()

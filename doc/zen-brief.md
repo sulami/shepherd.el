@@ -127,10 +127,9 @@ directory, and only shown when it reconciles with the ACP total within a cent.
 `skillful`, `extended-context`, `computer`, …), though the count varies with
 configuration, so read it from the notification rather than assuming a number.
 
-**Correction on plans:** omp does **not** emit ACP `plan` updates, despite the
-schema defining them and the adapter having a constructor. Probing a real turn
-that used the `todo` tool produced zero `plan` notifications; the plan exists
-only as that tool's prose output. See Step 5.
+**Verified:** `plan` updates do arrive. omp sends `sessionUpdate: "plan"` with
+structured `entries` of `{content, priority, status}` after each `todo` tool
+update, so the plan panel reads those rather than parsing prose. See Step 5.
 
 ### Steering
 
@@ -147,7 +146,7 @@ visible and editable, and can be recalled.
 | Requirement | Notes |
 |---|---|
 | One session list across all projects | Not grouped per project. |
-| Pick a working directory for a new chat | **No file browser.** "Realistically I'm working with the same 3–4 directories over and over." A picker over recently used directories. |
+| Pick a working directory for a new chat | **No file browser.** "Realistically I'm working with the same 3–4 directories over and over." In Emacs this is already solved: projectile tracks them, so no new picker UI is needed at all. |
 | Changing directory on an existing chat | Explicitly punted. |
 
 ### Notifications
@@ -212,7 +211,7 @@ The central mapping. Emacs already owns most of these widgets.
 |---|---|---|
 | Custom text input with queue | `minibuffer` via `read-string`, or a dedicated `comint`-style buffer for queued steering | Minibuffer is the standard prompt; queued steering needs a visible, editable buffer. |
 | Slash-command popup | `completing-read` with a metadata category, gated on empty input | Completion UI is free; the gate stays a one-line check. |
-| Workspace/directory picker | `completing-read` over recent dirs, `project-known-project-roots` as the seed | No new UI. The "3–4 directories" case is exactly what recentf gives you. |
+| Workspace/directory picker | **Nothing to build.** `projectile-known-projects` already holds the user's directories (37 on this machine); `completing-read` over it, or `projectile-switch-project`. | The port inherits the user's existing project list rather than maintaining a parallel one. |
 | Sidebar list of chats | `tabulated-list-mode` buffer (or `vtable`) | Sortable, keybound, refreshable; reuses `revert-buffer`. |
 | Day headings and grouping | `tabulated-list` with separator rows, or `magit-section` sections | `magit-section` gives collapsible grouped sections for free. |
 | Turn timer | Mode-line `:eval` fragment | Already implemented; 1 Hz refresh only while busy. |
@@ -356,62 +355,51 @@ Verify: send a prompt mid-turn, abort it, edit it, and confirm only the edited
 text is delivered. Then confirm a *sent* queued prompt arrives as the next turn
 rather than cancelling the current one.
 
-### Step 5 — plan display, from the `todo` tool's output
+### Step 5 — plan display, from ACP `plan` updates
 
-**Not from ACP plan updates.** omp emits none. The plan is the prose output of
-the `todo` tool, which rewrites the whole list on every call, so the **newest**
-todo row's output is the current plan and a chat with no todo calls has none.
-
-**Which field carries it (measured, not assumed).** Every todo frame in a real
-turn arrived with `status: "completed"` and one `content` block of
-`{type: "content", content: {type: "text", text: "…"}}`, with the plan text in
-that block; `rawOutput` was also present with the same text under
-`rawOutput.content`. So the existing `completed`/`failed` gate in
-`omp-sessions--apply-update` does **not** drop plan output — but do not rely on
-that: read the plan by sniffing the text (`looks_like_plan` below) from whatever
-frames arrive, and if a future omp version only sends `in_progress` frames, take
-the text from `rawOutput.content` rather than loosening the gate that prevents
-tool-output duplication. Verifying which of the two is populated is a one-line
-check when you implement it.
-
-Real output, captured from a live turn:
+**Correction to an earlier draft of this document.** I first wrote that omp emits
+no `plan` updates. That was wrong. Probing a turn that actually used the `todo`
+tool produced **four** `plan` notifications, and the sequence is regular:
 
 ```
-Remaining items (3):
- - Inspect the directory for README context [in_progress] (Tasks)
- - Create README.md [pending] (Tasks)
-Overall: 0/3 done, 3 open.
-Active phase 1/1 "Tasks" (0/3).
-  Tasks:
-    - [ ] Inspect the directory for README context (in progress)
-    - [ ] Create README.md
-    - [ ] Verify README.md exists and contains the intended content
+tool_call(Planning requested file addition) -> tool_call_update -> plan
+  -> tool_call(Creating requested hello file) -> … -> plan -> …
 ```
 
-Port Zen's `parse_plan` (`src/conversation.rs:180`), which is small and already
-proven:
+So a `plan` update follows each `todo` tool update, and omp sends
+`sessionUpdate: "plan"` with structured entries:
 
-- Sniff with `looks_like_plan`: the text contains `Overall:` **and** some line
-  begins `- [`. Do not key on the tool's name or title — omp fills the title
-  with intent prose.
-- `Overall: N/M done, K open.` gives the counts.
-- A phase heading is an *indented* `Name:` line with no checkbox (the indent is
-  what separates it from `Remaining items (3):`, which sits at column zero).
-- A step is `- [X] text` or `- [ ] text`; strip a trailing `(in progress)` marker
-  because the highlight already shows it.
-- Return nil when no phase has steps, so an unrelated tool cannot blank the
-  panel. A fully finished plan still parses — show it complete.
+```json
+{"sessionUpdate": "plan", "entries": [
+  {"content": "Check whether NOTES.md already exists.", "priority": "medium", "status": "in_progress"},
+  {"content": "Create NOTES.md with a notes heading.",       "priority": "medium", "status": "pending"}]}
+```
 
-**Current step**: the first not-done step across phases, in order. Track it by
-*position*, not by text: the same step text can appear in two phases ("Run
-tests" under Implement and under Verify), so matching by text highlights both.
+My earlier "no plan notifications" probe simply never counted update kinds
+during a turn that used the todo tool, and I set aside the `plan` updates that
+did appear during a `session/load` replay as belonging to an older session. That
+was an unfounded conclusion, and this document previously propagated it.
 
-Render it as a collapsible `magit-section` above the prompt, with `N/M done` in
-the heading. Hide the section when there is no plan.
+**Read the structured entries.** `content` is the step text, `status` is one of
+`pending` / `in_progress` / `completed`. That is the whole model — do not parse
+prose.
 
-Verify: prompt the agent to use the `todo` tool for a multi-step task and
-confirm the panel appears, the current step advances as it works, and no ACP
-`plan` notification is expected anywhere in the path.
+Fall back to Zen's `parse_plan` (`src/conversation.rs:180`) **only** if you need
+phase names, which the entries do not carry: omp's prose output groups steps
+under phase headings, while `plan` entries are a flat list. If phases matter,
+parse them from the todo tool's output as a supplement; if a flat checklist is
+enough, ignore the prose entirely.
+
+- Latest `plan` update wins; it replaces the whole list.
+- Current step: the first entry with `status != "completed"`, by position.
+- Empty `entries` (or no plan received) hides the section.
+- Render as a collapsible `magit-section` above the prompt with `N/M done` in the
+  heading.
+
+Verify: prompt the agent to use the `todo` tool for a multi-step task and assert
+that a `plan` notification arrives, that the panel reflects it, and that the
+current step advances as entries flip to `completed`. The absence of a `plan`
+notification is a bug to investigate, not the expected state.
 
 ### Step 6 — notifications
 
@@ -442,7 +430,9 @@ session; they must match exactly.
 
 - **macOS-only is not a constraint here.** Emacs runs everywhere the tooling
   does; use `executable-find` and standard paths rather than hardcoding.
-- **No file browser** for directory choice. A picker over recent directories.
+- **No file browser and no custom directory picker.** Use projectile's known
+  projects; it already tracks exactly the handful of directories the user works
+  in.
 - **No project grouping** in the session list.
 - **No notification banners** — sound only.
 - **Do not invent protocol fields.** If ACP does not send it, do not display it.
