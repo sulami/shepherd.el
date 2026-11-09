@@ -1,4 +1,4 @@
-;;; omp-sessions-costs.el --- Reconcile omp's cost split  -*- lexical-binding: t; -*-
+;;; shepherd-costs.el --- Reconcile omp's cost split  -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Robin Schroer
 
@@ -23,7 +23,7 @@
 ;; a shape this code does not know.  Any of those turns into a plausible-looking
 ;; split under a correct total, which is a worse lie than showing no split at
 ;; all, so nothing is returned unless the three disk sums add up to the ACP
-;; figure.  `omp-sessions-costs-breakdown' is that gate; the label degrades to
+;; figure.  `shepherd-costs-breakdown' is that gate; the label degrades to
 ;; the aggregate.
 ;;
 ;; Two properties here are load-bearing and were established by measuring:
@@ -35,7 +35,7 @@
 ;;   reconciliation by construction.
 ;;
 ;; * A sum read from disk is cached against each file's size and modification
-;;   time.  `omp-sessions-costs-label' is meant for a mode line, which redisplays
+;;   time.  `shepherd-costs-label' is meant for a mode line, which redisplays
 ;;   often, and one real transcript is 30 MB; re-reading it per redisplay would
 ;;   stall Emacs for seconds.
 
@@ -44,50 +44,50 @@
 (require 'cl-lib)
 (require 'json)
 (require 'subr-x)
-(require 'omp-sessions-core)
+(require 'shepherd-core)
 
 
-(defgroup omp-sessions nil
+(defgroup shepherd nil
   "Drive omp sessions from Emacs."
   :group 'tools
-  :prefix "omp-sessions-")
+  :prefix "shepherd-")
 
-(defcustom omp-sessions-sessions-root (expand-file-name "~/.omp/agent/sessions")
+(defcustom shepherd-sessions-root (expand-file-name "~/.omp/agent/sessions")
   "Directory where omp stores its session transcripts.
 Each project gets a subdirectory and each session a `<timestamp>_<id>.jsonl'
 file there, beside a directory of the same stem."
   :type 'directory)
 
-(defconst omp-sessions-costs--supported-version 3
+(defconst shepherd-costs--supported-version 3
   "Newest session-file version whose records this reader understands.
 omp writes version 3 today.  A newer version may move the fields read here, so
 an unknown version yields no split rather than a guess at a changed layout.")
 
-(defconst omp-sessions-costs--tolerance 0.01
+(defconst shepherd-costs--tolerance 0.01
   "Largest difference in USD at which the disk sums still count as the total.
 A cent, not a percentage: the figures are sums of many rounded per-call costs,
 so they differ from the agent's own total by rounding noise, and anything larger
 means the files are stale or incomplete.")
 
-(defvar omp-sessions-costs--location-cache (make-hash-table :test #'equal)
+(defvar shepherd-costs--location-cache (make-hash-table :test #'equal)
   "Cached (ROOT . SESSION-ID) -> (TRANSCRIPT . SIDE-DIR).
 Resolving a session walks every project directory, so it is done once; an entry
 is re-walked only when its transcript has disappeared.")
 
-(defvar omp-sessions-costs--totals-cache (make-hash-table :test #'equal)
+(defvar shepherd-costs--totals-cache (make-hash-table :test #'equal)
   "Cached file path -> (:offset :cost :supported :records :fingerprint).
 Keyed by path rather than by session, because a transcript and its advisor file
 are read independently and a session's side directory can gain files mid-run.")
 
-(defun omp-sessions-costs--sessions-root ()
+(defun shepherd-costs--sessions-root ()
   "Return the directory omp keeps its sessions in."
-  (let ((root (or omp-sessions-sessions-root
+  (let ((root (or shepherd-sessions-root
                   (expand-file-name "~/.omp/agent/sessions"))))
     (if (string-suffix-p "/" root) root (concat root "/"))))
 
 ;;; Locating a session
 
-(defun omp-sessions-costs--sibling-dir-p (transcript)
+(defun shepherd-costs--sibling-dir-p (transcript)
   "Return TRANSCRIPT's sibling directory, or nil when there is none.
 The directory is always the transcript path minus its extension, so it can be
 tested directly instead of re-walking the tree; a session that gains its first
@@ -95,7 +95,7 @@ subagent mid-run then starts counting without a cache invalidation."
   (let ((sibling (string-remove-suffix ".jsonl" transcript)))
     (when (file-directory-p sibling) sibling)))
 
-(defun omp-sessions-costs--walk (root wanted)
+(defun shepherd-costs--walk (root wanted)
   "Return the transcript under ROOT whose name ends in WANTED, or nil.
 WANTED is \"_<session-id>\".  One walk answers both halves: the transcript is
 the file and the side directory is the entry naming the same stem."
@@ -107,7 +107,7 @@ the file and the side directory is the entry naming the same stem."
                      (string-suffix-p (concat wanted ".jsonl") entry))
             (throw 'found entry)))))))
 
-(defun omp-sessions-costs--find-session (root session-id)
+(defun shepherd-costs--find-session (root session-id)
   "Return (cons TRANSCRIPT-PATH SIDE-DIR) for SESSION-ID under ROOT, or nil.
 The side directory is nil when the session has none, which is the case until a
 subagent or the advisor first runs."
@@ -118,23 +118,23 @@ subagent or the advisor first runs."
              (not (string-match-p "[/\\]" session-id)))
     (let* ((key (cons root session-id))
            (wanted (concat "_" session-id))
-           (hit (gethash key omp-sessions-costs--location-cache 'none)))
+           (hit (gethash key shepherd-costs--location-cache 'none)))
       (cond
        ;; A cached miss stays a miss until the file appears; `file-regular-p'
        ;; on the sentinel would otherwise signal.
        ((eq hit 'none)
-        (let ((transcript (omp-sessions-costs--walk root wanted)))
-          (puthash key (or transcript 'missing) omp-sessions-costs--location-cache)
+        (let ((transcript (shepherd-costs--walk root wanted)))
+          (puthash key (or transcript 'missing) shepherd-costs--location-cache)
           (when transcript
-            (cons transcript (omp-sessions-costs--sibling-dir-p transcript)))))
+            (cons transcript (shepherd-costs--sibling-dir-p transcript)))))
        ((stringp hit)
         (if (file-regular-p hit)
-            (cons hit (omp-sessions-costs--sibling-dir-p hit))
-          (remhash key omp-sessions-costs--location-cache)
-          (omp-sessions-costs--find-session root session-id)))
+            (cons hit (shepherd-costs--sibling-dir-p hit))
+          (remhash key shepherd-costs--location-cache)
+          (shepherd-costs--find-session root session-id)))
        (t nil)))))
 
-(defun omp-sessions-costs--side-files (directory)
+(defun shepherd-costs--side-files (directory)
   "Return DIRECTORY's JSONL files, sorted, or nil.
 Sorting keeps a run's file order stable; the totals do not depend on it.  A
 session that never ran a subagent or the advisor has no side directory at all,
@@ -144,7 +144,7 @@ so a nil DIRECTORY is the normal case rather than an error."
 
 ;;; Reading one file
 
-(defun omp-sessions-costs--record-cost (record)
+(defun shepherd-costs--record-cost (record)
   "Return RECORD's `message.usage.cost.total' as a float, or nil.
 Only message records carry a cost that the session total includes; the
 top-level `usage' on `model_usage' records is background work billed outside
@@ -155,7 +155,7 @@ the turn, so it is deliberately not read here."
                                                 (alist-get 'message record))))))
     (and (numberp total) (float total))))
 
-(defun omp-sessions-costs--absorb-line (line)
+(defun shepherd-costs--absorb-line (line)
   "Return (cons SUPPORTED COST) for one JSONL LINE, or nil if it is not a record.
 SUPPORTED is nil for a session header this reader does not understand."
   (let ((record (condition-case nil
@@ -168,11 +168,11 @@ SUPPORTED is nil for a session header this reader does not understand."
         ;; A missing version is not evidence of a changed layout, so such a
         ;; file is read rather than dropped.
         (cons (not (and (integerp version)
-                        (> version omp-sessions-costs--supported-version)))
+                        (> version shepherd-costs--supported-version)))
               0.0)))
-     (t (cons t (or (omp-sessions-costs--record-cost record) 0.0))))))
+     (t (cons t (or (shepherd-costs--record-cost record) 0.0))))))
 
-(defun omp-sessions-costs--absorb (path start)
+(defun shepherd-costs--absorb (path start)
   "Read PATH from byte START to the end, summing costs.
 Returns (:cost :supported :records :next), where :next is the offset of the last
 complete line.  The read resumes at START because a real transcript is 19 MB and
@@ -204,7 +204,7 @@ exceed the new file size, which is how a truncated or rewritten file shows up."
                            (buffer-substring-no-properties (point) end)
                            'utf-8)))
                    (result (unless (string-empty-p line)
-                             (omp-sessions-costs--absorb-line line))))
+                             (shepherd-costs--absorb-line line))))
               (setq next (+ start (1+ (- end (point-min)))))
               (when result
                 (cl-incf records)
@@ -214,13 +214,13 @@ exceed the new file size, which is how a truncated or rewritten file shows up."
               (forward-line 1)))))
       (list :cost cost :supported supported :records records :next next))))
 
-(defun omp-sessions-costs--sum-file (path)
+(defun shepherd-costs--sum-file (path)
   "Return the USD total recorded in the JSONL file at PATH.
 Only `message.usage.cost.total' is summed: `model_usage' records carry their
 own cost, but for background work that ACP never adds to a session's total, so
 including them would make the split reconcile against nothing.  Returns 0.0 when
 the file cannot be read or its format is unsupported."
-  (plist-get (omp-sessions-costs--file-totals path) :cost))
+  (plist-get (shepherd-costs--file-totals path) :cost))
 
 ;;; Reading with a resume point
 ;;
@@ -231,23 +231,23 @@ the file cannot be read or its format is unsupported."
 ;; means the file was rewritten in place, which neither the size nor the
 ;; modification time can distinguish from an append.
 
-(defconst omp-sessions-costs--fingerprint-window 64
+(defconst shepherd-costs--fingerprint-window 64
   "Bytes before the read offset that identify the file's content.
 omp compacts a session by rewriting it, and the replacement can land on the same
 length, so length alone cannot tell a rewrite from an append.")
 
-(defun omp-sessions-costs--file-stamp (path)
+(defun shepherd-costs--file-stamp (path)
   "Return a change stamp for PATH from its size and modification time."
   (let ((attributes (file-attributes path)))
     (when attributes
       (list (file-attribute-size attributes)
             (file-attribute-modification-time attributes)))))
 
-(defun omp-sessions-costs--fingerprint (path offset)
+(defun shepherd-costs--fingerprint (path offset)
   "Return a hash of the bytes ending at OFFSET in PATH, or nil.
 An append writes only at and after OFFSET, so these bytes are unchanged by one."
   (when (> offset 0)
-    (let ((start (max 0 (- offset omp-sessions-costs--fingerprint-window))))
+    (let ((start (max 0 (- offset shepherd-costs--fingerprint-window))))
       (condition-case nil
           (with-temp-buffer
             (let ((coding-system-for-read 'no-conversion))
@@ -255,17 +255,17 @@ An append writes only at and after OFFSET, so these bytes are unchanged by one."
             (secure-hash 'sha1 (current-buffer)))
         (error nil)))))
 
-(defun omp-sessions-costs--entry (path)
+(defun shepherd-costs--entry (path)
   "Return PATH's accumulated entry as (:offset :cost :supported :records).
 Never signals: a session file may vanish, and a mode line must not care."
   (let* ((size (or (file-attribute-size (file-attributes path)) 0))
-         (cached (gethash path omp-sessions-costs--totals-cache))
+         (cached (gethash path shepherd-costs--totals-cache))
          (offset (plist-get cached :offset))
          (rewritten (or (null cached)
                         (null offset)
                         (> offset size)
                         (not (equal (plist-get cached :fingerprint)
-                                    (omp-sessions-costs--fingerprint
+                                    (shepherd-costs--fingerprint
                                      path offset)))))
          (base (if rewritten
                    (list :offset 0 :cost 0.0 :supported t :records 0)
@@ -277,7 +277,7 @@ Never signals: a session file may vanish, and a mode line must not care."
      ((and (not rewritten) (>= (plist-get base :offset) size)) base)
      ((zerop size) base)
      (t
-      (let ((chunk (omp-sessions-costs--absorb path (plist-get base :offset))))
+      (let ((chunk (shepherd-costs--absorb path (plist-get base :offset))))
         (let ((entry (list :offset (plist-get chunk :next)
                            :cost (+ (plist-get base :cost)
                                     (plist-get chunk :cost))
@@ -292,12 +292,12 @@ Never signals: a session file may vanish, and a mode line must not care."
                                                (not rewritten)))
                            :records (+ (plist-get base :records)
                                        (plist-get chunk :records))
-                           :fingerprint (omp-sessions-costs--fingerprint
+                           :fingerprint (shepherd-costs--fingerprint
                                          path (plist-get chunk :next)))))
-          (puthash path entry omp-sessions-costs--totals-cache)
+          (puthash path entry shepherd-costs--totals-cache)
           entry))))))
 
-(defun omp-sessions-costs--file-totals (path)
+(defun shepherd-costs--file-totals (path)
   "Return (:supported BOOL :cost FLOAT) for the JSONL file at PATH.
 Unparsable lines are skipped rather than aborting, because a session file grows
 while it is read: its last line is often a half-written record, and dropping the
@@ -306,22 +306,22 @@ version makes the whole file untrusted instead, since the fields read here may
 have moved."
   (if (not (file-regular-p path))
       (list :supported nil :cost 0.0)
-    (let ((entry (omp-sessions-costs--entry path)))
+    (let ((entry (shepherd-costs--entry path)))
       (list :supported (and entry (plist-get entry :supported))
             :cost (or (plist-get entry :cost) 0.0)))))
 
-(defun omp-sessions-costs--totals (transcript sides)
+(defun shepherd-costs--totals (transcript sides)
   "Return the split across TRANSCRIPT and SIDES.
 :SUPPORTED is nil when any file could not be trusted, which makes the caller
 withhold the split entirely rather than report a partial one."
-  (let ((agent (omp-sessions-costs--file-totals transcript))
+  (let ((agent (shepherd-costs--file-totals transcript))
         (subagents 0.0)
         (advisors 0.0)
         (supported t))
     (unless (plist-get agent :supported)
       (setq supported nil))
     (dolist (path sides)
-      (let ((totals (omp-sessions-costs--file-totals path)))
+      (let ((totals (shepherd-costs--file-totals path)))
         (unless (plist-get totals :supported)
           (setq supported nil))
         (if (equal (file-name-nondirectory path) "__advisor.jsonl")
@@ -334,37 +334,37 @@ withhold the split entirely rather than report a partial one."
 
 ;;; Public interface
 
-(defun omp-sessions-costs-breakdown (session)
+(defun shepherd-costs-breakdown (session)
   "Return SESSION's cost split as a plist, or nil when it cannot be trusted.
 The plist is (:agent :subagents :advisors), in USD, summed from omp's own
 session files.  It is returned only when those three add up to the aggregate the
 agent reported over ACP, because a split beside a total it does not explain
 misdirects worse than showing no split at all."
-  (let ((stated (omp-sessions-session-cost session)))
+  (let ((stated (shepherd-session-cost session)))
     (when (and (numberp stated) (> stated 0))
-      (let* ((root (omp-sessions-costs--sessions-root))
-             (id (omp-sessions-session-id session))
-             (located (omp-sessions-costs--find-session root id)))
+      (let* ((root (shepherd-costs--sessions-root))
+             (id (shepherd-session-id session))
+             (located (shepherd-costs--find-session root id)))
         (when located
-          (let* ((sides (omp-sessions-costs--side-files (cdr located)))
-                 (totals (omp-sessions-costs--totals (car located) sides))
+          (let* ((sides (shepherd-costs--side-files (cdr located)))
+                 (totals (shepherd-costs--totals (car located) sides))
                  (agent (plist-get totals :agent))
                  (subagents (plist-get totals :subagents))
                  (advisors (plist-get totals :advisors)))
             (when (and (plist-get totals :supported)
                        (<= (abs (- stated (+ agent subagents advisors)))
-                           omp-sessions-costs--tolerance))
+                           shepherd-costs--tolerance))
               (list :agent agent
                     :subagents subagents
                     :advisors advisors))))))))
 
-(defun omp-sessions-costs--format-amount (amount)
+(defun shepherd-costs--format-amount (amount)
   "Format AMOUNT in USD, keeping enough digits to be useful below a cent."
   (if (and (> amount 0) (< amount 0.01))
       (format "%.4f" amount)
     (format "%.2f" amount)))
 
-(defun omp-sessions-costs--split-label (split)
+(defun shepherd-costs--split-label (split)
   "Return SPLIT rendered for one line, or nil when every category is zero.
 Categories that spent nothing are omitted, so a session that never used an
 advisor reads as a plain agent figure instead of a row of zeroes."
@@ -378,21 +378,21 @@ advisor reads as a plain agent figure instead of a row of zeroes."
       (concat (mapconcat (lambda (part)
                            (format "%s %s"
                                    (car part)
-                                   (omp-sessions-costs--format-amount
+                                   (shepherd-costs--format-amount
                                     (cdr part))))
                          parts
                          " + ")
               " USD"))))
 
-(defun omp-sessions-costs-label (session)
+(defun shepherd-costs-label (session)
   "Return SESSION's cost for a mode line or an echo area, or nil.
 The split when omp's files reconcile with the agent's total, and the bare
 aggregate otherwise."
-  (let ((split (omp-sessions-costs-breakdown session))
-        (stated (omp-sessions-session-cost session)))
-    (or (and split (omp-sessions-costs--split-label split))
+  (let ((split (shepherd-costs-breakdown session))
+        (stated (shepherd-session-cost session)))
+    (or (and split (shepherd-costs--split-label split))
         (when (numberp stated)
-          (format "%s USD" (omp-sessions-costs--format-amount stated))))))
+          (format "%s USD" (shepherd-costs--format-amount stated))))))
 
-(provide 'omp-sessions-costs)
-;;; omp-sessions-costs.el ends here
+(provide 'shepherd-costs)
+;;; shepherd-costs.el ends here

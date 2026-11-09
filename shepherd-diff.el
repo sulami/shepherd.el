@@ -1,4 +1,4 @@
-;;; omp-sessions-diff.el --- Review edits reported by the agent  -*- lexical-binding: t; -*-
+;;; shepherd-diff.el --- Review edits reported by the agent  -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Robin Schroer
 
@@ -30,23 +30,23 @@
 (require 'cl-lib)
 (require 'diff)
 (require 'subr-x)
-(require 'omp-sessions-core)
+(require 'shepherd-core)
 
-(declare-function omp-sessions--current-session "omp-sessions" ())
+(declare-function shepherd--current-session "shepherd" ())
 
 
-(defgroup omp-sessions nil
+(defgroup shepherd nil
   "Run and observe omp sessions from Emacs."
   :group 'tools
-  :prefix "omp-sessions-")
+  :prefix "shepherd-")
 
-(defcustom omp-sessions-diff-reuse-buffer t
+(defcustom shepherd-diff-reuse-buffer t
   "Non-nil to reuse one diff buffer per session.
 A resumed session with hundreds of edits would otherwise leave a buffer
 behind for every row the reader visits."
   :type 'boolean)
 
-(defun omp-sessions--buffer-with-text (name text)
+(defun shepherd--buffer-with-text (name text)
   "Return a temp buffer called NAME holding TEXT."
   (let ((buffer (generate-new-buffer name)))
     (with-current-buffer buffer
@@ -54,7 +54,7 @@ behind for every row the reader visits."
       (set-buffer-modified-p nil))
     buffer))
 
-(defun omp-sessions--rewrite-diff-headers (path)
+(defun shepherd--rewrite-diff-headers (path)
   "Point the diff in the current buffer at PATH.
 `diff-no-select' names its inputs after temp buffers, which is a path the
 reader has never seen and cannot open; replace it with the file the agent
@@ -75,17 +75,17 @@ a/ b/ prefixes: prefixing an absolute path produces `a//tmp/x'."
         (when (re-search-forward "^+++ \\(\\S-+\\)\\(.*\\)$" nil t)
           (replace-match (format "+++ %s%s" label (match-string 2)) t t))))))
 
-(defun omp-sessions-show-diff (_session diff)
+(defun shepherd-show-diff (_session diff)
   "Show DIFF, an edit snapshot, in `diff-mode'.
 This is the agent's report, not the repository's state; see
-`omp-sessions-show-repo-diff' for the latter."
+`shepherd-show-repo-diff' for the latter."
   (let* ((path (plist-get diff :path))
          (old (plist-get diff :old))
          (new (plist-get diff :new))
-         (old-buffer (omp-sessions--buffer-with-text " *omp-diff-old*" old))
-         (new-buffer (omp-sessions--buffer-with-text " *omp-diff-new*" new))
-         (name (format "*omp diff: %s*" (file-name-nondirectory path)))
-         (target (if (and omp-sessions-diff-reuse-buffer
+         (old-buffer (shepherd--buffer-with-text " *shepherd-diff-old*" old))
+         (new-buffer (shepherd--buffer-with-text " *shepherd-diff-new*" new))
+         (name (format "*shepherd diff: %s*" (file-name-nondirectory path)))
+         (target (if (and shepherd-diff-reuse-buffer
                           (get-buffer name))
                      (with-current-buffer (get-buffer name)
                        (let ((inhibit-read-only t)) (erase-buffer))
@@ -96,7 +96,7 @@ This is the agent's report, not the repository's state; see
           (with-current-buffer target
             (let ((inhibit-read-only t))
               (diff-no-select old-buffer new-buffer nil t target))
-            (omp-sessions--rewrite-diff-headers path)
+            (shepherd--rewrite-diff-headers path)
             ;; A new file has no old side, so say so rather than showing an
             ;; empty one as if the file used to be blank-and-then-edited.
             (when (null old)
@@ -113,23 +113,23 @@ This is the agent's report, not the repository's state; see
       (kill-buffer old-buffer)
       (kill-buffer new-buffer))))
 
-(defun omp-sessions-show-repo-diff (session)
+(defun shepherd-show-repo-diff (session)
   "Show the working tree's changes for SESSION's project.
 Authoritative and may include unrelated edits; use
-`omp-sessions-show-diff' for what the agent reported."
-  (interactive (list (omp-sessions--current-session)))
-  (let ((default-directory (omp-sessions-session-cwd session)))
+`shepherd-show-diff' for what the agent reported."
+  (interactive (list (shepherd--current-session)))
+  (let ((default-directory (shepherd-session-cwd session)))
     (if (fboundp 'magit-status)
         (magit-status default-directory)
       (vc-diff nil))))
 
-(defun omp-sessions-visit-location (session)
+(defun shepherd-visit-location (session)
   "Open the first file the current turn's tool calls touched."
-  (interactive (list (omp-sessions--current-session)))
-  (let ((path (car (omp-sessions-session-locations session))))
+  (interactive (list (shepherd--current-session)))
+  (let ((path (car (shepherd-session-locations session))))
     (if path
         (find-file path)
       (user-error "No file locations recorded for this turn"))))
 
-(provide 'omp-sessions-diff)
-;;; omp-sessions-diff.el ends here
+(provide 'shepherd-diff)
+;;; shepherd-diff.el ends here

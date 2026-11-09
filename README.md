@@ -1,4 +1,4 @@
-# omp-sessions
+# shepherd
 
 A small, project-aware Emacs client for [omp](https://github.com/can1357/oh-my-pi),
 roughly what Zen is to the desktop: start sessions in project roots, talk to them
@@ -10,26 +10,26 @@ inferred from files on disk.
 ## Usage
 
 ```elisp
-(add-to-list 'load-path "/path/to/omp-sessions")
-(require 'omp-sessions)
+(add-to-list 'load-path "/path/to/shepherd")
+(require 'shepherd)
 ```
 
-- `M-x omp-sessions-new` — start a session in the current project root (or
-  `M-x omp-sessions-new` with a directory) and open its transcript.  The root
+- `M-x shepherd-new` — start a session in the current project root (or
+  `M-x shepherd-new` with a directory) and open its transcript.  The root
   comes from `projectile-project-root` when projectile is loaded, then
   `project-current`, then the directory itself.
-- `M-x omp-sessions-list` — a buffer of every session, busy ones first, with
+- `M-x shepherd-list` — a buffer of every session, busy ones first, with
   turn state and accumulated cost.
-- `M-x omp-sessions-send` in a transcript buffer, or `s` in the list buffer,
+- `M-x shepherd-send` in a transcript buffer, or `s` in the list buffer,
   sends a prompt.
-- `M-x omp-sessions-send-to-project` starts a session and sends a prompt in
+- `M-x shepherd-send-to-project` starts a session and sends a prompt in
   one step.
-- `M-x omp-sessions-switch-model` changes the model for the current session,
+- `M-x shepherd-switch-model` changes the model for the current session,
   completing over the agent's own list.
-- `M-x omp-sessions-switch-thinking` does the same for the thinking level.
-- `M-x omp-sessions-switch-mode` switches between `default`, which runs
+- `M-x shepherd-switch-thinking` does the same for the thinking level.
+- `M-x shepherd-switch-mode` switches between `default`, which runs
   tools, and `plan`, which drafts a plan first.
-- `M-x omp-sessions-resume` reopens any session omp has stored, in its
+- `M-x shepherd-resume` reopens any session omp has stored, in its
   project directory, with the conversation replayed into the transcript.
   The list comes from the agent's own `session/list`, so it includes
   sessions started outside Emacs, and it refreshes each time the command
@@ -55,7 +55,7 @@ tool calls — so `TAB` can collapse a long chain of thought down to its
 heading while leaving the answer visible.
 
 Reasoning renders in a muted grey and your own prompts get a tinted, bold
-background, via the `omp-sessions-reasoning` and `omp-sessions-prompt`
+background, via the `shepherd-reasoning` and `shepherd-prompt`
 faces.  They deliberately do not inherit font-lock faces: themes disagree
 about those, and leuven paints `font-lock-doc-face` green.
 
@@ -68,14 +68,14 @@ shadow those keys.
 ## Approvals
 
 omp asks before running commands or writing files, and a client that
-ignores the request hangs the turn.  `omp-sessions-permission-action`
+ignores the request hangs the turn.  `shepherd-permission-action`
 controls the answer:
 
 - `ask` (default) — a `y-or-n-p` prompt names the tool and the project
 - `approve` — allow once, no prompt
 - `cancel` — reject immediately
 
-`omp-sessions-approval-mode` is passed to omp as `--approval-mode`:
+`shepherd-approval-mode` is passed to omp as `--approval-mode`:
 `write` (default), `always-ask`, `always-ask-cached` or `yolo`.
 
 Note that omp 18 only asks about shell commands.  Under `always-ask` it
@@ -85,16 +85,16 @@ approve them; `write` is the default for that reason.
 ## Configuration
 
 ```elisp
-(setq omp-sessions-executable "/opt/homebrew/bin/omp")   ; default: search exec-path, then mise
-(setq omp-sessions-approval-mode 'write)                  ; ask less
-(setq omp-sessions-permission-action 'approve)            ; answer yes automatically
-(setq omp-sessions-extra-arguments '("--model" "@tiny"))  ; appended after `acp'
+(setq shepherd-executable "/opt/homebrew/bin/omp")       ; default: search exec-path, then mise
+(setq shepherd-approval-mode 'write)                    ; ask less
+(setq shepherd-permission-action 'approve)              ; answer yes automatically
+(setq shepherd-extra-arguments '("--model" "@tiny"))      ; appended after `acp'
 ```
 
 Extra arguments go **after** `acp`, which is where the subcommand parses
 its own flags.
 
-`omp-sessions-turn-hook` runs on every turn boundary with the session and its
+`shepherd-turn-hook` runs on every turn boundary with the session and its
 buffer current, which is where extra UI belongs.
 
 ## How turn state works

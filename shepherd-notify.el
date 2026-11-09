@@ -1,4 +1,4 @@
-;;; omp-sessions-notify.el --- Tell the user a turn ended  -*- lexical-binding: t; -*-
+;;; shepherd-notify.el --- Tell the user a turn ended  -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Robin Schroer
 
@@ -22,31 +22,31 @@
 ;;; Code:
 
 (require 'cl-lib)
-(require 'omp-sessions-core)
+(require 'shepherd-core)
 
-(defgroup omp-sessions nil
+(defgroup shepherd nil
   "Run and observe omp sessions from Emacs."
   :group 'tools
-  :prefix "omp-sessions-")
+  :prefix "shepherd-")
 
-(defcustom omp-sessions-finish-sound t
+(defcustom shepherd-finish-sound t
   "Sound played when a turn finishes out of sight.
-Either a file name for `play-sound-file', or t for `omp-sessions-default-sound'.
+Either a file name for `play-sound-file', or t for `shepherd-default-sound'.
 Nil disables it."
   :type '(choice (const :tag "No sound" nil)
                  (const :tag "System sound" t)
                  file))
 
-(defcustom omp-sessions-default-sound "/System/Library/Sounds/Glass.aiff"
-  "Sound used when `omp-sessions-finish-sound' is t."
+(defcustom shepherd-default-sound "/System/Library/Sounds/Glass.aiff"
+  "Sound used when `shepherd-finish-sound' is t."
   :type 'file)
 
-(defun omp-sessions--session-visible-p (session)
+(defun shepherd--session-visible-p (session)
   "Return non-nil when SESSION's transcript is visible and focused.
 True only if some window shows the buffer, that window is selected, and
 its frame has focus -- so an unfocused frame, or a focused frame showing
 another buffer, both count as \"not looking at it\"."
-  (let ((buffer (omp-sessions-session-buffer session)))
+  (let ((buffer (shepherd-session-buffer session)))
     (and (buffer-live-p buffer)
          (cl-some (lambda (window)
                     (and (eq (window-buffer window) buffer)
@@ -54,23 +54,23 @@ another buffer, both count as \"not looking at it\"."
                          (frame-focus-state (window-frame window))))
                   (get-buffer-window-list buffer nil t)))))
 
-(defun omp-sessions-maybe-play-finish-sound (session)
+(defun shepherd-maybe-play-finish-sound (session)
   "Play the finish sound for SESSION unless it is already on screen."
-  (when (and omp-sessions-finish-sound
-             (not (omp-sessions--session-visible-p session)))
-    (let ((file (if (eq omp-sessions-finish-sound t)
-                    omp-sessions-default-sound
-                  omp-sessions-finish-sound)))
+  (when (and shepherd-finish-sound
+             (not (shepherd--session-visible-p session)))
+    (let ((file (if (eq shepherd-finish-sound t)
+                    shepherd-default-sound
+                  shepherd-finish-sound)))
       (condition-case err
           (play-sound-file file)
         (error
          ;; A missing sound file must not break the turn-end path; say so once
          ;; rather than on every turn.
-         (display-warning 'omp-sessions
+         (display-warning 'shepherd
                           (format "Could not play %s: %s" file (cadr err))
                           :error))))))
 
-(add-hook 'omp-sessions-turn-finished-hook #'omp-sessions-maybe-play-finish-sound)
+(add-hook 'shepherd-turn-finished-hook #'shepherd-maybe-play-finish-sound)
 
-(provide 'omp-sessions-notify)
-;;; omp-sessions-notify.el ends here
+(provide 'shepherd-notify)
+;;; shepherd-notify.el ends here

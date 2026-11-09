@@ -211,7 +211,7 @@ The central mapping. Emacs already owns most of these widgets.
 |---|---|---|
 | Custom text input with queue | `minibuffer` via `read-string`, or a dedicated `comint`-style buffer for queued steering | Minibuffer is the standard prompt; queued steering needs a visible, editable buffer. |
 | Slash-command popup | `completing-read` with a metadata category, gated on empty input | Completion UI is free; the gate stays a one-line check. |
-| Workspace picker | **Nothing to build.** Project context comes from `projectile-project-root` when projectile is loaded, else `project-current`, else the buffer's directory. No picker command: `M-x omp-sessions-new` opens in whichever project the buffer is in. | Call `projectile-project-root` directly — `projectile-global-mode` is not enabled in this config, so `project-find-functions` has no projectile finder and `project-current` would ignore `.projectile`-marked non-VCS trees. |
+| Workspace picker | **Nothing to build.** Project context comes from `projectile-project-root` when projectile is loaded, else `project-current`, else the buffer's directory. No picker command: `M-x shepherd-new` opens in whichever project the buffer is in. | Call `projectile-project-root` directly — `projectile-global-mode` is not enabled in this config, so `project-find-functions` has no projectile finder and `project-current` would ignore `.projectile`-marked non-VCS trees. |
 | Sidebar list of chats | `tabulated-list-mode` buffer (or `vtable`) | Sortable, keybound, refreshable; reuses `revert-buffer`. |
 | Day headings and grouping | `tabulated-list` with separator rows, or `magit-section` sections | `magit-section` gives collapsible grouped sections for free. |
 | Turn timer | Mode-line `:eval` fragment | Already implemented; 1 Hz refresh only while busy. |
@@ -293,14 +293,14 @@ patch (verified on the wire and in Zen's `FileDiff`):
 `oldText` is absent for a new file. ACP replaces a tool's content collection on
 every update, so the newest pair describes the file as it stands.
 
-**This package currently drops those blocks**: `omp-sessions--apply-update` only
+**This package currently drops those blocks**: `shepherd--apply-update` only
 collects blocks whose `type` is `"content"` with a `"text"` payload. Wiring them
 up is step one.
 
 Then keep two views apart — they answer different questions:
 
 1. **What the agent claimed it did.** Render the reported snapshot in a
-   `*omp-diff*` buffer with `diff-no-select` (it takes two buffers, so write
+   `*shepherd-diff*` buffer with `diff-no-select` (it takes two buffers, so write
    `oldText`/`newText` into temp buffers first) or `diff-mode` over a
    synthesised unified diff. This works for new files, for non-git trees, and for
    paths outside any repo. `diff-mode` gives `diff-apply-hunk` and
@@ -486,7 +486,7 @@ Emacs terms rather than pixels:
 - JetBrains `expUI` light palette with a mapped dark counterpart.
 - Collapse anything with more than one line of output.
 
-In Emacs these become: faces (`omp-sessions-prompt`, `omp-sessions-reasoning`),
+In Emacs these become: faces (`shepherd-prompt`, `shepherd-reasoning`),
 `invisible` text properties for folding, `window-point` insertion plus
 `recenter` for following, and `scroll-bar-mode` — all already implemented in
 this package.
