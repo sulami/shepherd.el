@@ -142,18 +142,26 @@ does.  It changes as the session is named, so this is re-applied by
              (if title title (concat dir " (new)"))
              48 nil nil "…"))))
 
+(defun shepherd--buffer-name-base (name)
+  "Return NAME without the `\<N>' suffix `rename-buffer' adds for duplicates."
+  (replace-regexp-in-string "\\<[0-9]+>\\'" "" name))
+
 (defun shepherd-transcript-sync-name (session)
   "Rename SESSION's transcript buffer to match its current title.
 Called from `shepherd-turn-hook', so a session is named by the time its
-first turn ends, and on rename.  The name is only changed when it differs,
-and `rename-buffer' uniquifies, so two sessions with the same title stay
-distinguishable rather than colliding."
+first turn ends, and from `shepherd-transcript-open'.
+
+The comparison ignores the `\<N>' suffix that `rename-buffer' adds when two
+sessions share a title: without that, the check fails for the second
+session on every turn boundary and renames it forever, since its name never
+equals the bare base.  Renaming only on a real change keeps `buffer-list'
+order stable, which is what makes `C-x b' predictable."
   (when-let* ((buffer (shepherd-session-buffer session)))
-    (when (and (buffer-live-p buffer)
-               (not (string= (buffer-name buffer)
-                             (shepherd--transcript-buffer-name session))))
-      (with-current-buffer buffer
-        (rename-buffer (shepherd--transcript-buffer-name session) t)))))
+    (when (buffer-live-p buffer)
+      (let ((wanted (shepherd--transcript-buffer-name session)))
+        (unless (string= (shepherd--buffer-name-base (buffer-name buffer)) wanted)
+          (with-current-buffer buffer
+            (rename-buffer wanted t)))))))
 
 (defun shepherd-transcript-open (session)
   "Show SESSION's transcript, rendering it if the buffer is new.
