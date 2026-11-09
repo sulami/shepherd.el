@@ -36,10 +36,19 @@ inferred from files on disk.
   runs.
 
 In the sessions list: `RET` opens a transcript, `r` resumes a recorded
-session, `k` stops a session, `g` refreshes.  In a transcript: `RET`/`i`
-sends a prompt, `m` switches the model, `t` the thinking level, `M` the
-agent mode, `TAB` folds the section at point, `S-TAB` folds or unfolds
+session, `k` stops a session, `g` refreshes.  Sessions are grouped by
+attention and then by day, with a live elapsed timer on running ones.
+
+In a transcript: `RET`/`i` sends a prompt (typing `/` on its own completes
+the agent's slash commands), `m` switches the model, `t` the thinking
+level, `M` the agent mode, `d` opens the agent's edit diff, `D` the repo's
+own diff, `o` visits the file the turn touched, `C-c s` takes back a
+queued prompt, `TAB` folds the section at point, `S-TAB` folds or unfolds
 all of them, `q` buries it.
+
+A prompt sent while a turn is running is queued, not sent: ACP has no
+steering, and a second `session/prompt` mid-turn makes omp cancel the
+running turn.  The queued text goes out when the turn ends.
 
 The transcript groups streamed output into sections — reasoning, response,
 tool calls — so `TAB` can collapse a long chain of thought down to its
@@ -66,9 +75,12 @@ controls the answer:
 - `approve` — allow once, no prompt
 - `cancel` — reject immediately
 
-`omp-sessions-approval-mode` is passed to omp as `--approval-mode` and
-decides how often the agent asks at all: `always-ask` (default),
-`always-ask-cached`, `write` or `yolo`.
+`omp-sessions-approval-mode` is passed to omp as `--approval-mode`:
+`write` (default), `always-ask`, `always-ask-cached` or `yolo`.
+
+Note that omp 18 only asks about shell commands.  Under `always-ask` it
+denies file writes itself without sending a request, so a client cannot
+approve them; `write` is the default for that reason.
 
 ## Configuration
 
@@ -98,8 +110,13 @@ sessions, so neither distinguishes busy from idle.
 
 ## Scope
 
-Prototype. It speaks ACP v1 over newline-delimited JSON-RPC on stdio, streams
-assistant text, thoughts, tool-call titles, usage and cost, answers permission
-requests according to `omp-sessions-permission-action`, and reads and changes
-the agent's config options, and replays a resumed session's history. Not yet
-done: editing transcripts, and a text-property transcript rendering.
+Speaks ACP v1 over newline-delimited JSON-RPC on stdio.  Streams assistant
+text, thoughts and tool calls into foldable sections; shows and changes the
+agent's model, thinking level and mode; displays the agent's plan; completes
+its slash commands; queues prompts sent mid-turn; renders edit diffs in
+`diff-mode`; replays a resumed session's history; and reconstructs the agent /
+subagent / advisor cost split from omp's session files, showing it only when it
+reconciles with the total ACP reports.
+
+Not yet done: editing transcripts, a text-property rendering of the transcript
+(it is plain streamed text), and inline image display.

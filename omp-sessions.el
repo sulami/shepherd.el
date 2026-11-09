@@ -30,6 +30,10 @@
 ;;; Code:
 
 (require 'omp-sessions-core)
+(require 'omp-sessions-diff)
+(require 'omp-sessions-notify)
+(require 'omp-sessions-costs)
+(require 'omp-sessions-plan)
 (require 'project)
 (require 'cl-lib)
 
@@ -95,6 +99,11 @@
   "m"   #'omp-sessions-switch-model
   "t"   #'omp-sessions-switch-thinking
   "M"   #'omp-sessions-switch-mode
+  "d"   #'omp-sessions-diff-at-point
+  "D"   #'omp-sessions-show-repo-diff
+  "o"   #'omp-sessions-visit-location
+  "C-c s" #'omp-sessions-steer-cancel
+  "C-c p" #'omp-sessions-insert-plan
   "TAB" #'omp-sessions-toggle-fold
   "S-TAB" #'omp-sessions-toggle-all-folds
   "g"   #'omp-sessions-refresh-list
@@ -206,9 +215,44 @@ Sections (reasoning, response, tool calls) fold with \\[omp-sessions-toggle-fold
 
 ;;; Turns
 
+(defun omp-sessions--read-prompt (session)
+  "Read a prompt for SESSION, completing slash commands.
+Completion is offered only for an empty-ish input that begins with `/',
+because omp's commands are only meaningful at the start of a prompt and
+running a 50-entry completion on every keystroke of a normal sentence
+would be pure overhead."
+  (let ((text (read-string "Prompt: ")))
+    (if (and (not (string-empty-p text))
+             (string-prefix-p "/" text)
+             (null (cdr (split-string text " " t))))
+        (let* ((commands (omp-sessions-session-commands session))
+               (names (mapcar (lambda (c) (plist-get c :name)) commands))
+               (stripped (substring text 1)))
+          (if (null commands)
+              text
+            (concat "/"
+                    (completing-read
+                     "Command: "
+                     (lambda (string predicate action)
+                       (if (eq action 'metadata)
+                           '(metadata
+                             (category . omp-sessions-command)
+                             (annotation-function
+                              . (lambda (candidate)
+                                  (when-let* ((c (cl-find candidate commands
+                                                          :key (lambda (x) (plist-get x :name))
+                                                          :test #'equal)))
+                                    (concat "  " (or (plist-get c :description) ""))))))
+                         (complete-with-action action names string predicate)))
+                     nil t nil nil stripped))))
+      text)))
+
 (defun omp-sessions-send (text)
   "Send TEXT to the session in the current transcript buffer."
-  (interactive "sPrompt: ")
+  (interactive
+   (list (omp-sessions--read-prompt
+          (or omp-sessions--session
+              (user-error "Not an omp session buffer")))))
   (let ((session (or omp-sessions--session
                      (user-error "Not an omp session buffer"))))
     (omp-sessions-send-prompt session text)))
@@ -282,16 +326,61 @@ relying on `project-current' to route through it."
   (setq-local revert-buffer-function
               (lambda (&rest _) (omp-sessions-list--refresh))))
 
+(defun omp-sessions-format-elapsed (seconds)
+  "Format SECONDS as one human unit: 2s, 3m, 4h, 3d.
+One unit only -- the largest that applies -- so the timer reads at a glance
+and never grows past the width reserved for it."
+  (let ((seconds (floor (or seconds 0))))
+    (cond ((< seconds 60) (format "%ds" seconds))
+          ((< seconds 3600) (format "%dm" (/ seconds 60)))
+          ((< seconds 86400) (format "%dh" (/ seconds 3600)))
+          (t (format "%dd" (/ seconds 86400))))))
+
+(defun omp-sessions--day-name (time)
+  "Return the group heading for TIME: Today, Yesterday, a weekday, or Older.
+Days 2 to 6 back get their weekday name; 7 to 30 collapse into one bucket,
+beyond that Older.  A future timestamp reads as Today rather than sorting
+into the future."
+  (let* ((today (time-to-days nil))
+         (when (time-to-days time))
+         (days (- today when)))
+    (cond ((<= days 0) "Today")
+          ((= days 1) "Yesterday")
+          ((<= days 6) (format-time-string "%A" time))
+          ((<= days 30) "Previous 30 days")
+          (t "Older"))))
+
+(defun omp-sessions--needs-attention-p (session)
+  "Non-nil when SESSION is waiting on the user.
+A busy session is working, not waiting; the interesting case is a session
+that has stopped with something for the reader to answer."
+  (and (not (omp-sessions-busy-p session))
+       (eq (omp-sessions-session-status session) 'waiting)))
+
 (defun omp-sessions-list--entries ()
-  "Return sessions, busy ones first, then by most recent."
-  (sort (copy-sequence omp-sessions--sessions)
-        (lambda (a b)
-          (let ((ab (omp-sessions-busy-p a))
-                (bb (omp-sessions-busy-p b)))
-            (cond ((and ab (not bb)) t)
-                  ((and bb (not ab)) nil)
-                  (t (string> (omp-sessions-session-cwd a)
-                              (omp-sessions-session-cwd b))))))))
+  "Return sessions grouped for display.
+Attention first, then day buckets, most recent first within each group."
+  (let ((groups (make-hash-table :test #'equal)))
+    (dolist (session omp-sessions--sessions)
+      (let* ((activity (omp-sessions-session-last-activity session))
+             (heading (if (omp-sessions--needs-attention-p session)
+                          "Needs attention"
+                        (omp-sessions--day-name
+                         (or activity (seconds-to-time 0))))))
+        (puthash heading (cons session (gethash heading groups)) groups)))
+    ;; Fix the group order independently of insertion.
+    (mapcar (lambda (heading)
+              (cons heading
+                    (sort (gethash heading groups)
+                          (lambda (a b)
+                            (> (or (omp-sessions-session-last-activity a) 0)
+                               (or (omp-sessions-session-last-activity b) 0))))))
+            (let ((order '("Needs attention" "Today" "Yesterday")))
+              (append order
+                      (cl-remove-if
+                       (lambda (h) (member h order))
+                       (sort (hash-table-keys groups)
+                             (lambda (a b) (string< a b)))))))))
 
 (defun omp-sessions--state (session)
   "Return the display state string for SESSION."
@@ -303,35 +392,49 @@ relying on `project-current' to route through it."
         ('error "error")
         (_ (format "%s" (omp-sessions-session-status session)))))))
 
+(defun omp-sessions--timer-label (session)
+  "Return the elapsed-time label for SESSION, or nil.
+Only a running turn has a clock: a finished session showing a frozen
+duration reads as if it were still working."
+  (when-let* ((started (omp-sessions-session-turn-started session)))
+    (when (omp-sessions-busy-p session)
+      (omp-sessions-format-elapsed (- (float-time) started)))))
+
 (defun omp-sessions-list--refresh ()
-  "Redraw the sessions list."
+  "Redraw the sessions list, grouped by attention and recency."
   (let ((inhibit-read-only t)
         (point-at-entry (get-text-property (point) 'omp-sessions-session)))
     (erase-buffer)
-    (insert (propertize "omp sessions\n\n" 'face 'bold))
-    (let ((entries (omp-sessions-list--entries)))
-      (if (not entries)
-          (insert "No sessions.  Start one with M-x omp-sessions-new.\n")
-        (dolist (session entries)
-          (let ((start (point)))
-            (insert (propertize (format "%-9s" (omp-sessions--state session))
-                                'face (if (omp-sessions-busy-p session)
-                                          'omp-sessions-busy
-                                        (omp-sessions--status-face
-                                         (omp-sessions-session-status session))))
-                    " "
-                    (propertize (abbreviate-file-name
-                                 (directory-file-name
-                                  (omp-sessions-session-cwd session)))
-                                'face 'default)
-                    (if-let* ((model (omp-sessions-model-label session)))
-                        (propertize (format "  %s" model) 'face 'font-lock-constant-face)
-                      "")
-                    (if-let* ((cost (omp-sessions-session-cost session)))
-                        (propertize (format "  $%.4f" cost) 'face 'shadow)
-                      "")
-                    "\n")
-            (put-text-property start (point) 'omp-sessions-session session)))))
+    (insert (propertize "omp sessions\n" 'face 'bold))
+    (let ((groups (omp-sessions-list--entries)))
+      (if (not groups)
+          (insert "\nNo sessions.  Start one with M-x omp-sessions-new.\n")
+        (dolist (group groups)
+          (insert (propertize (format "\n%s\n" (car group))
+                              'face 'font-lock-keyword-face))
+          (dolist (session (cdr group))
+            (let ((start (point)))
+              (insert (propertize (format "  %-9s " (omp-sessions--state session))
+                                  'face (if (omp-sessions-busy-p session)
+                                            'omp-sessions-busy
+                                          (omp-sessions--status-face
+                                           (omp-sessions-session-status session))))
+                      (propertize (abbreviate-file-name
+                                   (directory-file-name
+                                    (omp-sessions-session-cwd session)))
+                                  'face 'default)
+                      (if-let* ((model (omp-sessions-model-label session)))
+                          (propertize (format "  %s" model)
+                                      'face 'font-lock-constant-face)
+                        "")
+                      (if-let* ((timer (omp-sessions--timer-label session)))
+                          (propertize (format "  (%s)" timer) 'face 'shadow)
+                        "")
+                      (if-let* ((cost (omp-sessions-session-cost session)))
+                          (propertize (format "  $%.4f" cost) 'face 'shadow)
+                        "")
+                      "\n")
+              (put-text-property start (point) 'omp-sessions-session session))))))
     (goto-char (point-min))
     (when point-at-entry
       (omp-sessions-list--goto-session point-at-entry))))
@@ -393,8 +496,8 @@ obvious at a glance and the rest stays visible while working."
           (when-let* ((thinking (omp-sessions-config-value session "thinking")))
             (unless (member thinking '("off" nil))
               (concat "/" (propertize thinking 'face 'shadow))))
-          (when-let* ((cost (omp-sessions-session-cost session)))
-            (concat " " (propertize (format "$%.4f" cost) 'face 'shadow))))))
+          (when-let* ((cost (omp-sessions-costs-label session)))
+            (concat " " (propertize cost 'face 'shadow))))))
 
 ;;; Model and options
 
@@ -481,6 +584,27 @@ Returns the value string, completing over both the value and its label."
   ;; Same reason as `omp-sessions-mode': under a global `evil-mode' the
   ;; normal state swallows RET, s, k and g, leaving the list unusable.
   (evil-set-initial-state 'omp-sessions-list-mode 'emacs))
+
+(defun omp-sessions-diff-at-point ()
+  "Show the newest edit snapshot for the session in this buffer.
+With several files touched, prompts for which one."
+  (interactive)
+  (let* ((session (or omp-sessions--session
+                      (user-error "Not an omp session buffer")))
+         (diffs (omp-sessions-session-diffs session)))
+    (unless diffs
+      (user-error "No edits recorded for this session"))
+    (omp-sessions-show-diff
+     session
+     (if (= 1 (length diffs))
+         (car diffs)
+       (let* ((paths (mapcar (lambda (d) (plist-get d :path)) diffs))
+              (choice (completing-read "Diff for: "
+                                       (mapcar #'abbreviate-file-name paths)
+                                       nil t)))
+         (cl-find-if (lambda (d)
+                       (equal (abbreviate-file-name (plist-get d :path)) choice))
+                     diffs))))))
 
 ;;; Persistence commands
 

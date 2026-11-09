@@ -49,17 +49,23 @@ When nil, search `exec-path' and then the mise install location."
 Useful for `--profile' or `--model'."
   :type '(repeat string))
 
-(defcustom omp-sessions-approval-mode 'always-ask
+(defcustom omp-sessions-approval-mode 'write
   "Approval mode passed to omp as `--approval-mode'.
 One of `always-ask', `always-ask-cached', `write' or `yolo'.
 
-The default asks, and unanswered requests are surfaced in the buffer for
-you to approve or reject.  `yolo' approves everything and is what a
-non-interactive client must use to get any work done at all."
-  :type '(choice (const :tag "Ask every time" always-ask)
+Measured against omp 18.12.4: only shell commands produce a
+`session/request_permission', which this client answers.  File writes do
+not -- under `always-ask' omp denies them itself with \"Tool call denied by
+user\" and never asks, so a client cannot approve what it is not asked
+about, and a session that cannot edit files is useless.
+
+`write' is therefore the default: writes go through, commands still ask.
+Use `yolo' to stop asking entirely, and `always-ask' only if you want every
+edit refused."
+  :type '(choice (const :tag "Auto-approve writes, ask for commands" write)
+                 (const :tag "Ask for commands, deny writes (broken in omp 18)" always-ask)
                  (const :tag "Ask once, then cache" always-ask-cached)
-                 (const :tag "Auto-approve writes" write)
-                 (const :tag "Auto-approve everything" yolo)))
+                 (const :tag "Approve everything" yolo)))
 
 (defcustom omp-sessions-permission-action 'ask
   "How to answer agent permission requests.
@@ -74,6 +80,13 @@ does not hang); `approve' allows once without asking."
   "Hook run whenever a session starts or finishes a turn.
 Each function receives the session struct and is called with the
 session's buffer current, so it can update faces or mode lines."
+  :type 'hook)
+
+(defcustom omp-sessions-turn-finished-hook nil
+  "Hook run when a turn ends, with the session as its argument.
+Unlike `omp-sessions-turn-hook' this fires once per turn, after the
+status is back to idle, so it is the right place for notifications and
+anything that must not run on every state change."
   :type 'hook)
 
 (defconst omp-sessions--protocol-version 1
@@ -109,7 +122,34 @@ insertion point cannot make streaming chunks land in the wrong place.")
               :documentation "The transcript section currently receiving text.
 One of `reasoning', `answer' or nil.  Streamed chunks arrive in many
 small pieces, so the block has to be opened once and appended to, not
-created per chunk."))
+created per chunk.")
+  (diffs nil
+         :documentation "Edit snapshots from the current turn, newest first.
+Each is a plist of :path, :old and :new, taken from ACP diff content
+blocks.  These are whole-file snapshots, not patches.")
+  (plan nil
+         :documentation "The agent's latest plan.
+A list of plists with :content, :priority and :status, straight from the
+`plan' session update.")
+  (commands nil
+            :documentation "Slash commands the agent advertises.
+Each is a plist of :name and :description, from
+`available_commands_update'.")
+  (locations nil
+             :documentation "Files the current turn's tool calls touched.
+Collected from `toolCall.locations' so a row can jump to the file.")
+  (last-activity nil
+                 :documentation "Float time of the last prompt or agent write.
+Drives recency sorting in the sessions list; never stamped for draft
+typing, which would reorder rows under the cursor.")
+  (turn-started nil
+                :documentation "Float time this turn began, for the elapsed timer.
+Cleared when the turn ends, so a finished session shows no clock.")
+  (queued-steer nil
+                :documentation "A prompt held while a turn was running.
+ACP has no steering: a second `session/prompt' mid-turn makes omp cancel
+the running turn and start over, so the text is kept here and sent when
+the turn ends."))
 
 (defvar omp-sessions--sessions nil
   "All live sessions, newest last.")
@@ -506,7 +546,10 @@ red-and-bold warning face under most themes."
              (text (alist-get 'text content)))
         (when text
           (setf (omp-sessions-session-output session)
-                (concat (or (omp-sessions-session-output session) "") text))
+                (concat (or (omp-sessions-session-output session) "") text)
+                ;; The agent writing counts as activity, so a session it is
+                ;; still producing output for cannot sort below an idle one.
+                (omp-sessions-session-last-activity session) (float-time))
           (omp-sessions--append-block-text session text 'answer))))
      ((equal kind "agent_thought_chunk")
       (let* ((content (alist-get 'content update))
@@ -515,6 +558,13 @@ red-and-bold warning face under most themes."
           (omp-sessions--append-block-text session text 'reasoning))))
      ((equal kind "tool_call")
       (let ((title (or (alist-get 'title update) "tool")))
+        ;; Locations name the files this call touched; keep them so a row can
+        ;; jump to the file even when the call reports no diff.
+        (dolist (location (append (alist-get 'locations update) nil))
+          (let ((path (alist-get 'path location)))
+            (when path
+              (cl-pushnew path (omp-sessions-session-locations session)
+                       :test #'equal))))
         ;; A tool call ends whatever was streaming: the answer resumes in a
         ;; fresh section afterwards rather than continuing under a heading
         ;; that no longer describes it.
@@ -533,6 +583,13 @@ red-and-bold warning face under most themes."
       ;; same command several times per call as the output grows.
       (when (member (alist-get 'status update) '("completed" "failed"))
         (let* ((blocks (append (alist-get 'content update) nil))
+               (diffs (delq nil
+                            (mapcar (lambda (block)
+                                      (when (equal (alist-get 'type block) "diff")
+                                        (list :path (alist-get 'path block)
+                                              :old (alist-get 'oldText block)
+                                              :new (alist-get 'newText block))))
+                                    blocks)))
                (texts (delq nil
                             (mapcar (lambda (block)
                                       (let ((inner (alist-get 'content block)))
@@ -548,9 +605,39 @@ red-and-bold warning face under most themes."
                          (delq nil (mapcar #'string-trim
                                            (cdr texts)))))
                (output (when results (mapconcat #'identity results "\n"))))
+          ;; Diff blocks are whole-file snapshots; keep them on the session so
+          ;; a command can open one in diff-mode.  ACP replaces the content
+          ;; collection on every update, so the newest snapshot per path wins.
+          (dolist (diff diffs)
+            (when (plist-get diff :path)
+              (setf (omp-sessions-session-diffs session)
+                    (cons diff
+                          (cl-remove (plist-get diff :path)
+                                     (omp-sessions-session-diffs session)
+                                     :key (lambda (d) (plist-get d :path))
+                                     :test #'equal)))))
           (when (and output (not (string-empty-p output)))
             (omp-sessions--append-block-text
              session (omp-sessions--truncate-text output 4000) 'tool)))))
+     ((equal kind "plan")
+      ;; omp sends this after each todo update, with the full list.
+      (setf (omp-sessions-session-plan session)
+            (mapcar (lambda (entry)
+                      (list :content (alist-get 'content entry)
+                            :priority (alist-get 'priority entry)
+                            :status (alist-get 'status entry)))
+                    (append (alist-get 'entries update) nil)))
+      (omp-sessions--refresh-display session)
+      ;; Rendering lives in the plan module so the core keeps no opinion about
+      ;; presentation; the call is optional because the core is usable alone.
+      (when (fboundp 'omp-sessions-insert-plan)
+        (omp-sessions-insert-plan session)))
+     ((equal kind "available_commands_update")
+      (setf (omp-sessions-session-commands session)
+            (mapcar (lambda (command)
+                      (list :name (alist-get 'name command)
+                            :description (alist-get 'description command)))
+                    (append (alist-get 'availableCommands update) nil))))
      ((equal kind "usage_update")
       ;; Cost grows during a turn, so this has to refresh the mode line
       ;; rather than wait for the turn to end.
@@ -694,12 +781,51 @@ commentary for why no file-based signal is trustworthy."
 
 (defun omp-sessions-send-prompt (session text &optional callback)
   "Send TEXT as the next prompt to SESSION.
-CALLBACK is called with the session when the turn ends."
+CALLBACK is called with the session when the turn ends.
+
+When a turn is already running the text cannot be steered into it: omp
+cancels the running turn and starts over on a second `session/prompt', so
+it is queued instead and flushed when the turn ends.  See
+`omp-sessions-steer-cancel' for taking it back."
+  (if (eq (omp-sessions-session-status session) 'idle)
+      (omp-sessions--send-prompt-now session text callback)
+    (setf (omp-sessions-session-queued-steer session) text)
+    (omp-sessions--insert-transcript
+     session (format "\n> %s   [queued]\n" text) 'font-lock-comment-face)
+    (omp-sessions--notify session)
+    session))
+
+(defun omp-sessions-steer-cancel (session)
+  "Take back the queued prompt for SESSION, returning it.
+The caller re-enters it for editing; nothing is sent."
+  (let ((queued (omp-sessions-session-queued-steer session)))
+    (unless queued
+      (user-error "Nothing queued for this session"))
+    (setf (omp-sessions-session-queued-steer session) nil)
+    (omp-sessions--notify session)
+    queued))
+
+(defun omp-sessions--flush-steer (session)
+  "Send SESSION's queued prompt, if the turn has ended."
+  (when (and (omp-sessions-session-queued-steer session)
+             (eq (omp-sessions-session-status session) 'idle))
+    (let ((text (omp-sessions-session-queued-steer session)))
+      (setf (omp-sessions-session-queued-steer session) nil)
+      (omp-sessions--send-prompt-now session text))))
+
+(defun omp-sessions--send-prompt-now (session text &optional callback)
+  "Send TEXT to SESSION immediately, which must be idle.
+CALLBACK runs when the turn ends.  Split from `omp-sessions-send-prompt'
+so the queued path can bypass the queue without recursing."
   (unless (eq (omp-sessions-session-status session) 'idle)
     (user-error "Session is not ready (status: %s)"
                 (omp-sessions-session-status session)))
   (setf (omp-sessions-session-output session) ""
-        (omp-sessions-session-status session) 'busy)
+        (omp-sessions-session-status session) 'busy
+        (omp-sessions-session-last-activity session) (float-time)
+        (omp-sessions-session-turn-started session) (float-time)
+        ;; A new turn starts with a clean slate of the files it touches.
+        (omp-sessions-session-locations session) nil)
   ;; Record the question here rather than in the command that sent it, so
   ;; every entry point -- the transcript, the list, and the project command
   ;; -- leaves the prompt visible above its answer.
@@ -719,8 +845,12 @@ CALLBACK is called with the session when the turn ends."
        (setf (omp-sessions-session-status session) 'idle
              ;; The turn is over: nothing more streams into that section,
              ;; so it must not capture the next prompt echo.
-             (omp-sessions-session-open-block session) nil)))
+             (omp-sessions-session-open-block session) nil
+             (omp-sessions-session-turn-started session) nil)))
      (omp-sessions--notify session)
+     (run-hook-with-args 'omp-sessions-turn-finished-hook session)
+     ;; A held prompt goes out now, while the session is idle.
+     (omp-sessions--flush-steer session)
      (when callback (funcall callback session)))))
 
 (defun omp-sessions-stop (session)
