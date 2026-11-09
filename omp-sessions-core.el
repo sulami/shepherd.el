@@ -449,6 +449,15 @@ one-line summary shown when the section is folded."
     ('prompt 'font-lock-comment-face)
     (_ 'default)))
 
+(defun omp-sessions--start-prompt-block (session text)
+  "Record TEXT as a prompt in SESSION's transcript.
+Used both for a live prompt and for a replayed one, so the transcript
+reads the same either way."
+  (setf (omp-sessions-session-open-block session) nil)
+  (omp-sessions--insert-transcript session
+                                   (format "\n> %s\n" text)
+                                   'font-lock-comment-face))
+
 (defun omp-sessions--append-block-text (session text kind)
   "Append TEXT to SESSION's open block of KIND, opening one if needed.
 Consecutive chunks of the same kind extend one section, so folding covers
@@ -465,6 +474,13 @@ the whole reasoning or answer rather than a fragment of it."
   "Fold UPDATE into SESSION's stream state."
   (let ((kind (alist-get 'sessionUpdate update)))
     (cond
+     ((equal kind "user_message_chunk")
+      ;; Replayed prompts carry an ACP text block: `{type: text, text: ...}'.
+      (let* ((content (alist-get 'content update))
+             (text (or (alist-get 'text content)
+                       (and (stringp content) content))))
+        (when (and text (not (string-empty-p text)))
+          (omp-sessions--start-prompt-block session text))))
      ((equal kind "agent_message_chunk")
       (let* ((content (alist-get 'content update))
              (text (alist-get 'text content)))
@@ -485,6 +501,15 @@ the whole reasoning or answer rather than a fragment of it."
         (setf (omp-sessions-session-open-block session) nil)
         (omp-sessions--open-block session 'tool (format "Tool: %s" title))
         (omp-sessions--insert-transcript session "\n")))
+     ((equal kind "tool_call_update")
+      ;; Replay sends these for every tool call, and a live turn uses them
+      ;; for output; without this branch replayed calls show no result.
+      (let ((output (alist-get 'text
+                               (car (append (alist-get 'content
+                                                       (alist-get 'rawOutput update))
+                                            nil)))))
+        (when (and output (not (string-empty-p (string-trim output))))
+          (omp-sessions--append-block-text session (string-trim output) 'tool))))
      ((equal kind "usage_update")
       ;; Cost grows during a turn, so this has to refresh the mode line
       ;; rather than wait for the turn to end.
@@ -585,9 +610,15 @@ needs keeping."
     session))
 
 (defun omp-sessions--attach-session (session callback &optional session-id)
-  "Attach SESSION to SESSION-ID, or create a new one, then call CALLBACK."
+  "Attach SESSION to SESSION-ID, or create a new one, then call CALLBACK.
+
+Resuming uses `session/load' rather than `session/resume': load replays
+the stored conversation as `session/update' notifications, so the
+transcript is rebuilt in the buffer, and every replay arrives before the
+request is answered -- 2100 updates landed ahead of the reply on a large
+session -- which means nothing else has to wait for them."
   (omp-sessions--request
-   session (if session-id "session/resume" "session/new")
+   session (if session-id "session/load" "session/new")
    (if session-id
        `((sessionId . ,session-id)
          (cwd . ,(omp-sessions-session-cwd session))
@@ -631,10 +662,7 @@ CALLBACK is called with the session when the turn ends."
   ;; Record the question here rather than in the command that sent it, so
   ;; every entry point -- the transcript, the list, and the project command
   ;; -- leaves the prompt visible above its answer.
-  (setf (omp-sessions-session-open-block session) nil)
-  (omp-sessions--insert-transcript session
-                                   (format "\n> %s\n" text)
-                                   'font-lock-comment-face)
+  (omp-sessions--start-prompt-block session text)
   (omp-sessions--notify session)
   (omp-sessions--request
    session "session/prompt"

@@ -28,9 +28,10 @@ inferred from files on disk.
 - `M-x omp-sessions-switch-mode` switches between `default`, which runs
   tools, and `plan`, which drafts a plan first.
 - `M-x omp-sessions-resume` reopens any session omp has stored, in its
-  project directory. The list comes from the agent's own `session/list`, so
-  it includes sessions started outside Emacs, and it refreshes each time the
-  command runs.
+  project directory, with the conversation replayed into the transcript.
+  The list comes from the agent's own `session/list`, so it includes
+  sessions started outside Emacs, and it refreshes each time the command
+  runs.
 
 In the sessions list: `RET` opens a transcript, `r` resumes a recorded
 session, `k` stops a session, `g` refreshes.  In a transcript: `RET`/`i`
@@ -93,5 +94,5 @@ sessions, so neither distinguishes busy from idle.
 Prototype. It speaks ACP v1 over newline-delimited JSON-RPC on stdio, streams
 assistant text, thoughts, tool-call titles, usage and cost, answers permission
 requests according to `omp-sessions-permission-action`, and reads and changes
-the agent's config options. Not yet done: resuming existing sessions, editing
-transcripts, and a text-property transcript rendering.
+the agent's config options, and replays a resumed session's history. Not yet
+done: editing transcripts, and a text-property transcript rendering.
