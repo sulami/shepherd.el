@@ -126,10 +126,15 @@ omp writes one JSON object per line, so partial lines are buffered."
                      ;; over: omp sometimes writes diagnostics to stdout.
                      (message "omp-sessions: unparsable line: %S" err)
                      nil))))
-    (when (alist-get 'method message)
-      (omp-sessions--handle-notification session message))
-    (when-let* ((id (alist-get 'id message)))
-      (omp-sessions--handle-response session id message))))
+    ;; Dispatch on the presence of `method', not on `id'.  An agent request
+    ;; such as `session/request_permission' carries both a method and a
+    ;; top-level id, so keying on the id alone would feed it to the response
+    ;; handler and let agent ids collide with ours; omp starts its own ids at
+    ;; 0 while our first request is 1.
+    (if (alist-get 'method message)
+        (omp-sessions--handle-notification session message)
+      (when-let* ((id (alist-get 'id message)))
+        (omp-sessions--handle-response session id message)))))
 
 (defun omp-sessions--handle-response (session id message)
   "Resolve SESSION's pending request ID with MESSAGE."
@@ -139,28 +144,53 @@ omp writes one JSON object per line, so partial lines are buffered."
       (funcall (cdr entry) message))))
 
 (defun omp-sessions--handle-notification (session message)
-  "Apply notification MESSAGE to SESSION."
+  "Apply notification or agent request MESSAGE to SESSION."
   (let* ((method (alist-get 'method message))
          (params (alist-get 'params message)))
     (cond
      ;; The agent asking permission would block the turn forever if ignored,
      ;; so answer the way a headless client must: allow nothing implicitly.
      ((string= method "session/request_permission")
-      (omp-sessions--answer-permission session params))
+      (omp-sessions--answer-permission session message))
      ((string= method "session/update")
       (omp-sessions--apply-update session (alist-get 'update params)))
      (t nil))))
 
-(defun omp-sessions--answer-permission (session params)
-  "Deny the permission request in PARAMS for SESSION.
-A prototype must not silently approve edits on the user's behalf."
-  (let ((id (alist-get 'id params)))
-    (ignore session)
-    (when id
+(defun omp-sessions--answer-permission (session message)
+  "Cancel the permission request MESSAGE for SESSION.
+The request id is top-level, beside `method' -- not inside `params',
+where a notification's payload would put it.  Getting this wrong means
+no reply is ever sent and the turn waits forever, so it is read from
+MESSAGE here.
+
+A prototype must not approve edits on the user's behalf."
+  (let ((id (alist-get 'id message)))
+    (when (numberp id)
       (omp-sessions--send-raw
        session `((jsonrpc . "2.0")
                  (id . ,id)
                  (result . ((outcome . ((outcome . "cancelled"))))))))))
+
+(defun omp-sessions--process-sentinel (session process event)
+  "Mark SESSION as dead when PROCESS reports EVENT.
+Without this, a crash or a killed process leaves the outstanding prompt
+in the pending table, so `omp-sessions-busy-p' reports `running' forever
+and the row can never settle."
+  (when (and (memq (process-status process) '(exit signal closed failed))
+             (not (eq (omp-sessions-session-status session) 'error)))
+    (let ((code (process-exit-status process)))
+      (setf (omp-sessions-session-status session) 'error
+            (omp-sessions-session-last-error session)
+            (format "omp exited (%s%s)%s"
+                    (string-trim event)
+                    (if (integerp code) (format ", code %d" code) "")
+                    (let ((stderr (string-trim (or (omp-sessions-session-stderr session) ""))))
+                      (if (string-empty-p stderr) "" (format ": %s" stderr))))
+            (omp-sessions-session-pending session) (make-hash-table :test #'eq))
+      (omp-sessions--insert-transcript
+       session (format "\n[omp exited: %s]\n" (omp-sessions-session-last-error session))
+       'font-lock-warning-face)
+      (omp-sessions--notify session))))
 
 (defun omp-sessions--insert-transcript (session text &optional face)
   "Append TEXT to SESSION's transcript buffer, in FACE when given.
@@ -248,6 +278,8 @@ CALLBACK is called with the session once it is ready to take a prompt."
                    :connection-type 'pipe
                    :filter (lambda (_proc chunk)
                              (omp-sessions--process-filter session chunk))
+                   :sentinel (lambda (proc event)
+                               (omp-sessions--process-sentinel session proc event))
                    :stderr (make-pipe-process
                             :name (format "%s-stderr" name)
                             :noquery t
