@@ -49,8 +49,8 @@ When nil, search `exec-path' and then the mise install location."
 Useful for `--profile' or `--model'."
   :type '(repeat string))
 
-(defcustom shepherd-approval-mode 'write
-  "Approval mode passed to omp as `--approval-mode'.
+(defcustom shepherd-approval-mode 'yolo
+  "Approval mode new sessions are started with, as omp's `--approval-mode'.
 One of `always-ask', `always-ask-cached', `write' or `yolo'.
 
 Measured against omp 18.12.4: only shell commands produce a
@@ -59,9 +59,9 @@ not -- under `always-ask' omp denies them itself with \"Tool call denied by
 user\" and never asks, so a client cannot approve what it is not asked
 about, and a session that cannot edit files is useless.
 
-`write' is therefore the default: writes go through, commands still ask.
-Use `yolo' to stop asking entirely, and `always-ask' only if you want every
-edit refused."
+`yolo' is the default because the point of the tool is to run sessions, not
+to answer a prompt per command.  `write' keeps commands asking while writes
+go through; `always-ask' denies every write."
   :type '(choice (const :tag "Auto-approve writes, ask for commands" write)
                  (const :tag "Ask for commands, deny writes (broken in omp 18)" always-ask)
                  (const :tag "Ask once, then cache" always-ask-cached)
@@ -89,26 +89,89 @@ status is back to idle, so it is the right place for notifications and
 anything that must not run on every state change."
   :type 'hook)
 
+(defcustom shepherd-sessions-root (expand-file-name "~/.omp/agent/sessions")
+  "Directory where omp stores its session transcripts.
+Each project gets a subdirectory and each session a
+`<timestamp>_<id>.jsonl' file there, beside a directory of the same stem
+holding its subagent transcripts.  Both the title lookup and the cost
+breakdown read this store; nothing else is authoritative for either."
+  :type 'directory)
+
 (declare-function shepherd--current-session "shepherd" ())
 
 (defconst shepherd--protocol-version 1
   "ACP protocol version this client speaks.")
 
+(cl-defstruct (shepherd-block (:constructor shepherd-block--create))
+  "One row of a session's transcript.
+Blocks are the transcript's model, and the buffer is a projection of them:
+the buffer can be killed, reopened or never created at all, and the
+conversation still exists.  Streaming appends chunks to the newest block
+rather than to the buffer, so a closed view costs nothing and a reopened
+one is rebuilt from what the agent actually sent.
+
+TEXT is joined lazily from CHUNKS: an answer arrives in hundreds of
+fragments, and concatenating each onto a growing string copies the whole
+answer per chunk."
+  (id 0)
+  (kind 'answer
+        :documentation "One of `prompt', `reasoning', `answer', `tool', `notice' or `plan'.")
+  (title nil :documentation "Heading text; the tool name, or the notice's label.")
+  (chunks nil :documentation "Fragments received so far, newest first.")
+  (text-cache nil)
+  (folded nil :documentation "Whether the body is hidden.  Kept here, not in the text,
+because a chunk that has not been rendered yet cannot carry a property.")
+  (open t :documentation "Non-nil while the agent may still append to this block.")
+  (start nil :documentation "View marker at the block's first character, or nil.")
+  (end nil :documentation "View marker after the block's last character, or nil.")
+  (body-start nil
+              :documentation "View marker where the body begins, after the heading.
+Folding hides from here to the block's end, so the heading stays readable.")
+  (rendered-text nil
+                 :documentation "What the view currently shows for this block's body.")
+  (settled nil
+            :documentation "Non-nil once the block stopped growing and was finalised.
+Markdown fontification and the initial fold decision happen then, not while
+chunks are still arriving.")
+  (status nil
+          :documentation "The ACP status of a tool call: `pending', `in_progress',
+`completed' or `failed'.  Drives whether the body is worth showing, and
+whether the heading states a failure.")
+  (extra nil :documentation "Kind-specific data, such as an edit block's path."))
+
 (cl-defstruct (shepherd-session (:constructor shepherd-session--create))
   "A single omp session driven by this Emacs."
   (id nil)
   (cwd nil)
-  (title nil)
+  (title nil :documentation "Display name: a local rename, else the agent's own
+stored title, else the first prompt.  See `shepherd-session-label'.")
+  (user-titled nil :documentation "Non-nil once the user named this session, which
+stops the agent's stored title and the provisional one from overriding it.")
+  (approval nil
+            :documentation "The `--approval-mode' this session's process was started with.
+omp has no ACP option for it, so changing it means a new process; this is
+what the mode line shows and what a restart reuses.")
   (status 'starting)
   (process nil)
-  (buffer nil)
+  (proc-buffer nil :documentation "Hidden buffer that receives the process's stdout.
+It is not the transcript: sharing one buffer meant closing the view killed
+the session and left the session pointing at a dead buffer.")
+  (buffer nil :documentation "The transcript view buffer, or nil when none is open.
+Disposable: `shepherd-transcript-render' rebuilds it from BLOCKS.")
+  (blocks nil :documentation "Transcript blocks, newest first.
+Newest first so streaming appends in constant time and the streaming block
+is `(car blocks)'.")
+  (next-block-id 0)
+  (tool-blocks (make-hash-table :test #'equal)
+               :documentation "toolCallId -> tool block.
+Progress updates name the call they belong to, so the block is found by id
+rather than by assuming the newest tool row is the one being updated.")
   (pending (make-hash-table :test #'eq)
            :documentation "Request id -> (METHOD . callback).
 The callback is called with the whole response object.")
   (next-id 0)
   (buffer-fill nil)
   (stderr "" :documentation "Recent stderr, for error reporting.")
-  (output "" :documentation "Partial assistant text of the current turn.")
   (cost nil)
   (tokens nil)
   (config-options nil
@@ -116,15 +179,6 @@ The callback is called with the whole response object.")
 Each entry has :id, :category, :current and :options, where :options is
 the selectable values.")
   (last-error nil)
-  (insert-position nil
-                   :documentation "Marker where the next chunk is appended.
-Markers move with the text, so an overlay or a narrowed region above the
-insertion point cannot make streaming chunks land in the wrong place.")
-  (open-block nil
-              :documentation "The transcript section currently receiving text.
-One of `reasoning', `answer' or nil.  Streamed chunks arrive in many
-small pieces, so the block has to be opened once and appended to, not
-created per chunk.")
   (diffs nil
          :documentation "Edit snapshots from the current turn, newest first.
 Each is a plist of :path, :old and :new, taken from ACP diff content
@@ -151,7 +205,11 @@ Cleared when the turn ends, so a finished session shows no clock.")
                 :documentation "A prompt held while a turn was running.
 ACP has no steering: a second `session/prompt' mid-turn makes omp cancel
 the running turn and start over, so the text is kept here and sent when
-the turn ends."))
+the turn ends.")
+  (settle-timer nil
+                :documentation "Idle timer that finalises the open block once the
+stream goes quiet.  Markdown is only re-parsed when a block has stopped
+growing, so this is what keeps a mid-word reparse out of the view."))
 
 (defvar shepherd--sessions nil
   "All live sessions, newest last.")
@@ -371,9 +429,16 @@ would make a cost tick or an option change look like a turn boundary."
   "Mark SESSION as dead when PROCESS reports EVENT.
 Without this, a crash or a killed process leaves the outstanding prompt
 in the pending table, so `shepherd-busy-p' reports `running' forever
-and the row can never settle."
-  (when (and (memq (process-status process) '(exit signal closed failed))
-             (not (eq (shepherd-session-status session) 'error)))
+and the row can never settle.
+
+A process that is no longer SESSION's is ignored: `shepherd-restart' kills
+the old one after installing the new one, and its \"killed\" event must not
+stamp the restarted session as failed.  A session the user stopped is
+ignored for the same reason: `shepherd-stop' kills the process on purpose,
+and reporting that as a crash would be a lie the user cannot dismiss."
+  (when (and (eq process (shepherd-session-process session))
+             (memq (process-status process) '(exit signal closed failed))
+             (not (memq (shepherd-session-status session) '(error stopped))))
     (let ((code (process-exit-status process)))
       (setf (shepherd-session-status session) 'error
             (shepherd-session-last-error session)
@@ -383,104 +448,103 @@ and the row can never settle."
                     (let ((stderr (string-trim (or (shepherd-session-stderr session) ""))))
                       (if (string-empty-p stderr) "" (format ": %s" stderr))))
             (shepherd-session-pending session) (make-hash-table :test #'eq))
-      (shepherd--insert-transcript
-       session (format "\n[omp exited: %s]\n" (shepherd-session-last-error session))
-       'font-lock-warning-face)
+      (shepherd--add-notice session
+                            (format "omp exited: %s"
+                                    (shepherd-session-last-error session)))
       (shepherd--notify session))))
 
-(defun shepherd--insert-position (session buffer)
-  "Return SESSION's insert marker in BUFFER, creating it if needed.
-A marker rather than `point-max' so that text inserted by anything else
--- an overlay, a folded section, the user's own typing in a log -- cannot
-shift where streamed output lands."
-  (let ((marker (shepherd-session-insert-position session)))
-    (unless (and (markerp marker) (eq (marker-buffer marker) buffer))
-      (setq marker (set-marker (make-marker) (point-max) buffer))
-      (setf (shepherd-session-insert-position session) marker))
-    marker))
+;;; Transcript model
 
-(defun shepherd--insert-transcript (session text &optional face inherit-fold)
-  "Append TEXT to SESSION's transcript buffer, in FACE when given.
-Keeps point at the end when it was already there, so streaming output
-does not fight a reader who scrolled up.
+;; The transcript is a list of blocks in the session struct; the buffer is a
+;; projection of them.  This split is what makes a closed window harmless: the
+;; process writes into blocks, and a view can be rebuilt from them at any time.
+;; It also keeps the reader's view stable, because blocks only ever grow at the
+;; end and the view re-renders the block that changed rather than the buffer.
 
-INHERIT-FOLD makes the text invisible when the section receiving it is
-folded.  Only streamed block text passes it: a prompt echo is inserted
-right after the previous section's body but before the next section
-opens, so inheriting there would hide the user's own question under the
-fold of the answer they just read."
-  (let ((buffer (shepherd-session-buffer session)))
-    (when (buffer-live-p buffer)
-      (with-current-buffer buffer
-        (let* ((inhibit-read-only t)
-               (at-end (= (point) (point-max)))
-               (marker (shepherd--insert-position session buffer))
-               (start (marker-position marker))
-               (folded (and inherit-fold
-                            (plist-get (shepherd--section-at (1- start))
-                                       :folded))))
-          (save-excursion
-            (goto-char marker)
-            (insert (if face (propertize text 'face face) text))
-            (set-marker marker (point)))
-          (when folded
-            (put-text-property start (point-max) 'invisible 'shepherd-fold))
-          (when at-end (goto-char (point-max))))))))
+(declare-function shepherd-view-block-added "shepherd-transcript" (session block))
+(declare-function shepherd-view-block-appended "shepherd-transcript" (session block))
+(declare-function shepherd-view-block-finished "shepherd-transcript" (session block))
+(declare-function shepherd-view-refresh "shepherd-transcript" (session &optional block))
+(declare-function shepherd-insert-plan "shepherd-plan" (&optional session))
 
-(defvar shepherd--sections nil
-  "Registered transcript sections, newest first.
-Each entry is a plist of :buffer, :start, :end and :folded.  :end is a
-marker so the section grows as text streams into it, and starting a new
-section closes the previous one.  :folded is kept here rather than being
-read back from the text, because text that has not been streamed in yet
-cannot carry an `invisible' property.")
+(defun shepherd-block-text (block)
+  "Return BLOCK's full text.
+Chunks are kept in reverse so appending is constant time; this is the one
+place that pays for joining them, and only when a block is rendered."
+  (or (shepherd-block-text-cache block)
+      (setf (shepherd-block-text-cache block)
+            (apply #'concat (nreverse (copy-sequence
+                                       (shepherd-block-chunks block)))))))
 
-(defun shepherd--register-section (buffer start)
-  "Record a section in BUFFER beginning at START, ending at buffer end.
-The end is a marker, so the section grows with the text streamed into it;
-starting a new section closes the previous one by pinning its end."
-  (let ((previous (cl-find-if (lambda (section)
-                                (eq (plist-get section :buffer) buffer))
-                              shepherd--sections)))
+(defun shepherd--apply-text (block text)
+  "Append TEXT to BLOCK and invalidate its joined text."
+  (setf (shepherd-block-chunks block) (cons text (shepherd-block-chunks block))
+        (shepherd-block-text-cache block) nil))
+
+(defun shepherd--replace-block-text (block text)
+  "Make TEXT BLOCK's whole body.
+Tool progress frames repeat the complete output so far rather than a delta,
+so their block is rewritten instead of appended to."
+  (setf (shepherd-block-chunks block) (list text)
+        (shepherd-block-text-cache block) nil))
+
+(defun shepherd--close-block (session)
+  "Mark SESSION's newest block closed, so the next chunk starts a new one.
+Returns the closed block, or nil when there was nothing open."
+  (when-let* ((block (car (shepherd-session-blocks session))))
+    (when (shepherd-block-open block)
+      (setf (shepherd-block-open block) nil)
+      block)))
+
+(defun shepherd--start-block (session kind &optional title extra)
+  "Append a new KIND block to SESSION's transcript and return it.
+TITLE is the heading; EXTRA is kind-specific data.  Whatever was still
+receiving text is closed first: a tool call ends the answer above it, and
+the answer after it starts a fresh block rather than continuing under a
+heading that no longer describes it."
+  (let* ((previous (shepherd--close-block session))
+         (block (shepherd-block--create
+                 :id (cl-incf (shepherd-session-next-block-id session))
+                 :kind kind :title title :extra extra)))
+    ;; A block that is no longer receiving text can be finalised now rather
+    ;; than waiting for the idle timer: this is where its markdown gets
+    ;; parsed and its initial fold decided.
     (when previous
-      (setf (plist-get previous :end) (copy-marker start)))
-    (push (list :buffer buffer
-                :start start
-                :end (copy-marker (point-max) t)
-                :folded nil)
-          shepherd--sections)))
+      (shepherd-view-block-finished session previous))
+    (push block (shepherd-session-blocks session))
+    (shepherd-view-block-added session block)
+    block))
 
-(defun shepherd--section-at (pos)
-  "Return the section plist containing POS, or nil."
-  (let ((buffer (current-buffer)))
-    (when (boundp 'shepherd--sections)
-      (cl-find-if (lambda (section)
-                    (and (eq (plist-get section :buffer) buffer)
-                         (<= (plist-get section :start) pos)))
-                  shepherd--sections))))
+(defun shepherd--append-text (session kind text)
+  "Append TEXT to SESSION's newest block, opening a KIND block if needed.
+An empty chunk opens nothing: the agent sends them (an empty thought before
+a tool call is common), and a block created for one renders as a heading
+with no body."
+  (unless (string-empty-p text)
+    (let ((block (car (shepherd-session-blocks session))))
+      (unless (and block (shepherd-block-open block) (eq (shepherd-block-kind block) kind))
+        (setq block (shepherd--start-block
+                     session kind
+                     (pcase kind
+                       ('reasoning "Thinking")
+                       ('answer "Response")
+                       (_ (capitalize (symbol-name kind))))))
+        ;; Reasoning is the one kind that starts folded.  It is the agent
+        ;; talking to itself, and a turn's transcript is unreadable when
+        ;; every chain of thought is open; the heading shows its first line,
+        ;; so it is still skimmable without unfolding anything.
+        (when (eq kind 'reasoning)
+          (setf (shepherd-block-folded block) t)))
+      (shepherd--apply-text block text)
+      (shepherd-view-block-appended session block)
+      block)))
 
-(defun shepherd--open-block (session kind heading)
-  "Start a new collapsible KIND section in SESSION's transcript.
-KIND is a symbol stored in the section's text properties; HEADING is the
-one-line summary shown when the section is folded."
-  (let ((buffer (shepherd-session-buffer session)))
-    (when (buffer-live-p buffer)
-      (with-current-buffer buffer
-        (let ((inhibit-read-only t)
-              (at-end (= (point) (point-max)))
-              (marker (shepherd--insert-position session buffer)))
-          (save-excursion
-            (goto-char marker)
-            (insert "\n")
-            (let ((start (point)))
-              (insert (propertize (format "%s\n" heading)
-                                  'face (shepherd--block-face kind)
-                                  'shepherd-heading kind))
-              (put-text-property start (point) 'shepherd-section-start t)
-              (shepherd--register-section buffer start))
-            (set-marker marker (point)))
-          (when at-end (goto-char (point-max)))
-          (setf (shepherd-session-open-block session) kind))))))
+(defun shepherd--add-notice (session text)
+  "Append TEXT to SESSION's transcript as a notice block."
+  (let ((block (shepherd--start-block session 'notice nil)))
+    (shepherd--apply-text block text)
+    (shepherd-view-block-added session block)
+    block))
 
 (defun shepherd--truncate-text (text limit)
   "Return TEXT shortened to LIMIT characters, noting how much was cut.
@@ -491,49 +555,52 @@ prefix rather than letting one result swamp the buffer."
     (concat (substring text 0 limit)
             (format "\n… %d more characters" (- (length text) limit)))))
 
-(defun shepherd--block-face (kind)
-  "Face for a transcript section of KIND."
-  (pcase kind
-    ('reasoning 'shepherd-reasoning)
-    ('answer 'default)
-    ('tool 'shepherd-tool)
-    ('prompt 'shepherd-prompt)
-    (_ 'default)))
-
 (defun shepherd--start-prompt-block (session text)
   "Record TEXT as a prompt in SESSION's transcript.
 Used both for a live prompt and for a replayed one, so the transcript
 reads the same either way."
-  (setf (shepherd-session-open-block session) nil)
-  (shepherd--insert-transcript session
-                                   (format "\n> %s\n" text)
-                                   'shepherd-prompt))
+  (let ((block (shepherd--start-block session 'prompt nil)))
+    (shepherd--apply-text block text)
+    (shepherd-view-block-added session block)
+    block))
 
-(defun shepherd--append-block-text (session text kind)
-  "Append TEXT to SESSION's open block of KIND, opening one if needed.
-Consecutive chunks of the same kind extend one section, so folding covers
-the whole reasoning or answer rather than a fragment of it.
 
-The body carries the same face as the heading: giving only the heading a
-face leaves the reasoning at the default foreground, which is exactly the
-distinction the grey is meant to make.  Tool bodies are the exception --
-they stay at the default face so command output does not become the
-loudest thing in the buffer, which it would, since it inherits a
-red-and-bold warning face under most themes."
-  (unless (eq (shepherd-session-open-block session) kind)
-    (shepherd--open-block session kind
-                              (pcase kind
-                                ('reasoning "Reasoning")
-                                ('answer "Response")
-                                (_ (capitalize (symbol-name kind))))))
-  (shepherd--insert-transcript session text
-                                   (pcase kind
-                                     ('reasoning (shepherd--block-face kind))
-                                     (_ nil))
-                                   t))
+(defun shepherd--tool-display (blocks)
+  "Return (OUTPUT . DIFFS) for a tool call's content BLOCKS.
+ACP repeats the command as the first content block, which the heading
+already shows, and sends the same result twice (once with a trailing
+newline), so the echo is dropped and identical results collapse."
+  (let (texts diffs)
+    (dolist (block (append blocks nil))
+      (pcase (alist-get 'type block)
+        ("content"
+         (let ((inner (alist-get 'content block)))
+           (when (equal (alist-get 'type inner) "text")
+             (push (alist-get 'text inner) texts))))
+        ("diff"
+         (push (list :path (alist-get 'path block)
+                     :old (alist-get 'oldText block)
+                     :new (alist-get 'newText block))
+               diffs))))
+    (let* ((texts (nreverse texts))
+           ;; The first block echoes the command for execute calls, which the
+           ;; heading already states.  It is recognised by its shape rather
+           ;; than by position: an edit call's first block is its result, and
+           ;; dropping that unconditionally threw away what the call did.
+           (texts (if (and (cdr texts) (string-prefix-p "$ " (or (car texts) "")))
+                      (cdr texts)
+                    texts))
+           (results (delete-dups
+                     (delq nil (mapcar #'string-trim texts)))))
+      (cons (when results (mapconcat #'identity results "\n"))
+            (nreverse diffs)))))
+
+(defun shepherd--tool-block (session tool-id)
+  "Return SESSION's block for the tool call TOOL-ID, or nil."
+  (gethash tool-id (shepherd-session-tool-blocks session)))
 
 (defun shepherd--apply-update (session update)
-  "Fold UPDATE into SESSION's stream state."
+  "Fold UPDATE into SESSION's transcript."
   (let ((kind (alist-get 'sessionUpdate update)))
     (cond
      ((equal kind "user_message_chunk")
@@ -547,93 +614,73 @@ red-and-bold warning face under most themes."
       (let* ((content (alist-get 'content update))
              (text (alist-get 'text content)))
         (when text
-          (setf (shepherd-session-output session)
-                (concat (or (shepherd-session-output session) "") text)
-                ;; The agent writing counts as activity, so a session it is
-                ;; still producing output for cannot sort below an idle one.
-                (shepherd-session-last-activity session) (float-time))
-          (shepherd--append-block-text session text 'answer))))
+          ;; The agent writing counts as activity, so a session it is still
+          ;; producing output for cannot sort below an idle one.
+          (setf (shepherd-session-last-activity session) (float-time))
+          (shepherd--append-text session 'answer text))))
      ((equal kind "agent_thought_chunk")
       (let* ((content (alist-get 'content update))
              (text (alist-get 'text content)))
         (when text
-          (shepherd--append-block-text session text 'reasoning))))
+
+          (shepherd--append-text session 'reasoning text))))
      ((equal kind "tool_call")
-      (let ((title (or (alist-get 'title update) "tool")))
+      ;; One block per call, keyed by toolCallId, so the progress updates that
+      ;; follow land on the call they belong to instead of on whichever tool
+      ;; row happens to be newest.
+      (let* ((tool-id (alist-get 'toolCallId update))
+             (title (or (alist-get 'title update) "tool"))
+             (block (shepherd--start-block session 'tool title tool-id)))
+        (setf (shepherd-block-extra block) tool-id
+              (shepherd-block-status block) (alist-get 'status update))
+        (when tool-id
+          (puthash tool-id block (shepherd-session-tool-blocks session)))
         ;; Locations name the files this call touched; keep them so a row can
         ;; jump to the file even when the call reports no diff.
         (dolist (location (append (alist-get 'locations update) nil))
           (let ((path (alist-get 'path location)))
             (when path
               (cl-pushnew path (shepherd-session-locations session)
-                       :test #'equal))))
-        ;; A tool call ends whatever was streaming: the answer resumes in a
-        ;; fresh section afterwards rather than continuing under a heading
-        ;; that no longer describes it.
-        (setf (shepherd-session-open-block session) nil)
-        (shepherd--open-block session 'tool (format "Tool: %s" title))
-        (shepherd--insert-transcript session "\n")))
+                          :test #'equal))))
+        (setf (shepherd-block-extra block)
+              (list :tool-id tool-id :kind (alist-get 'kind update)))))
+
      ((equal kind "tool_call_update")
-      ;; Replay sends these for every tool call, carrying the display form in
-      ;; `content' -- a vector of blocks, `{type: content, content: {text}}'
-      ;; among them.  `rawOutput' also holds the result, but it is the whole
-      ;; raw blob and can run to megabytes, so it is not read here.
-      ;;
-      ;; Only a finished call is appended.  The agent emits one of these per
-      ;; progress frame with status `in_progress', each repeating the command
-      ;; and the partial output so far, so appending them all would print the
-      ;; same command several times per call as the output grows.
-      (when (member (alist-get 'status update) '("completed" "failed"))
-        (let* ((blocks (append (alist-get 'content update) nil))
-               (diffs (delq nil
-                            (mapcar (lambda (block)
-                                      (when (equal (alist-get 'type block) "diff")
-                                        (list :path (alist-get 'path block)
-                                              :old (alist-get 'oldText block)
-                                              :new (alist-get 'newText block))))
-                                    blocks)))
-               (texts (delq nil
-                            (mapcar (lambda (block)
-                                      (let ((inner (alist-get 'content block)))
-                                        (and (equal (alist-get 'type block) "content")
-                                             (equal (alist-get 'type inner) "text")
-                                             (alist-get 'text inner))))
-                                    blocks)))
-               ;; The first block repeats the command, which the heading
-               ;; already shows, and the agent sends the same result twice
-               ;; (once with a trailing newline), so drop the echo and
-               ;; collapse identical results.
-               (results (delete-dups
-                         (delq nil (mapcar #'string-trim
-                                           (cdr texts)))))
-               (output (when results (mapconcat #'identity results "\n"))))
-          ;; Diff blocks are whole-file snapshots; keep them on the session so
-          ;; a command can open one in diff-mode.  ACP replaces the content
-          ;; collection on every update, so the newest snapshot per path wins.
-          (dolist (diff diffs)
-            (when (plist-get diff :path)
-              (setf (shepherd-session-diffs session)
-                    (cons diff
-                          (cl-remove (plist-get diff :path)
-                                     (shepherd-session-diffs session)
-                                     :key (lambda (d) (plist-get d :path))
-                                     :test #'equal)))))
-          (when (and output (not (string-empty-p output)))
-            (shepherd--append-block-text
-             session (shepherd--truncate-text output 4000) 'tool)))))
+      ;; ACP sends one of these per progress frame, each repeating the whole
+      ;; content array.  The block's text is therefore replaced, not appended:
+      ;; the frame carries the complete output so far, and appending would
+      ;; print the growing output once per frame.
+      (let ((block (shepherd--tool-block session (alist-get 'toolCallId update))))
+        (when block
+          (let* ((display (shepherd--tool-display (alist-get 'content update)))
+                 (output (car display))
+                 (diffs (cdr display)))
+            ;; Diff blocks are whole-file snapshots; keep them on the session
+            ;; so a command can open one in diff-mode.  ACP replaces the
+            ;; content collection on every update, so the newest per path wins.
+            (dolist (diff diffs)
+              (when (plist-get diff :path)
+                (setf (shepherd-session-diffs session)
+                      (cons diff
+                            (cl-remove (plist-get diff :path)
+                                       (shepherd-session-diffs session)
+                                       :key (lambda (d) (plist-get d :path))
+                                       :test #'equal)))))
+            (when diffs
+              (setf (plist-get (shepherd-block-extra block) :diff) (car diffs)))
+            (shepherd--replace-block-text block (or output ""))
+            (setf (shepherd-block-status block) (alist-get 'status update))
+            (shepherd-view-refresh session)))))
      ((equal kind "plan")
-      ;; omp sends this after each todo update, with the full list.
+      ;; omp sends this after each todo update, with the full list, and the
+      ;; newest list replaces the previous one wholesale.
       (setf (shepherd-session-plan session)
             (mapcar (lambda (entry)
                       (list :content (alist-get 'content entry)
                             :priority (alist-get 'priority entry)
                             :status (alist-get 'status entry)))
                     (append (alist-get 'entries update) nil)))
-      (shepherd--refresh-display session)
-      ;; Rendering lives in the plan module so the core keeps no opinion about
-      ;; presentation; the call is optional because the core is usable alone.
-      (when (fboundp 'shepherd-insert-plan)
-        (shepherd-insert-plan session)))
+      (shepherd-insert-plan session))
      ((equal kind "available_commands_update")
       (setf (shepherd-session-commands session)
             (mapcar (lambda (command)
@@ -654,11 +701,6 @@ red-and-bold warning face under most themes."
       (shepherd--store-config-options
        session (alist-get 'configOptions update))
       (shepherd--refresh-display session))
-     ((equal kind "session_info_update")
-      (let ((updated (alist-get 'updatedAt update)))
-        (setf (shepherd-session-title session)
-              (or (shepherd-session-title session)
-                  (when updated "")))))
      (t nil))))
 
 (defun shepherd--send-raw (session object)
@@ -683,76 +725,141 @@ red-and-bold warning face under most themes."
 
 ;;; Session lifecycle
 
+(defun shepherd--spawn-process (session)
+  "Create SESSION's omp process and return it.
+The process writes its stdout into a hidden buffer that nobody displays:
+the transcript is rendered from the session's blocks, so the two must not
+be the same buffer.  When they were, `quit-window' with
+`kill-buffer-on-exit' killed the transcript, which also killed the session's
+only data and left the struct pointing at a dead buffer."
+  (let ((name (format "shepherd:%s" (shepherd--short-name session))))
+    (setf (shepherd-session-proc-buffer session)
+          (generate-new-buffer (format " *%s*" name)))
+    (make-process
+     :name name
+     :buffer (shepherd-session-proc-buffer session)
+     ;; Every flag goes after `acp': that subcommand owns them, and
+     ;; `--approval-mode' before `acp' is parsed as a global flag with
+     ;; different semantics.
+     :command (append (list (shepherd-executable) "acp"
+                            "--approval-mode"
+                            (symbol-name (shepherd-session-approval session)))
+                      shepherd-extra-arguments)
+     :coding 'utf-8-unix
+     :noquery t
+     :connection-type 'pipe
+     :filter (lambda (_proc chunk)
+               (shepherd--process-filter session chunk))
+     :sentinel (lambda (proc event)
+                 (shepherd--process-sentinel session proc event))
+     :stderr (make-pipe-process
+              :name (format "%s-stderr" name)
+              :noquery t
+              :filter (lambda (_proc chunk)
+                        (setf (shepherd-session-stderr session)
+                              (substring
+                               (concat (shepherd-session-stderr session)
+                                       chunk)
+                               -4000)))))))
+
+(defun shepherd--handshake (session callback session-id &optional method)
+  "Initialize SESSION's process, then attach it and call CALLBACK.
+SESSION-ID, when given, is the stored session to attach to, using METHOD:
+`session/load' replays the conversation, `session/resume' picks it up
+without replaying.  METHOD defaults to `session/load'."
+  (shepherd--request
+   session "initialize"
+   `((protocolVersion . ,shepherd--protocol-version)
+     (clientInfo . ((name . "shepherd")
+                    (version . "0.1.0"))))
+   (lambda (reply)
+     (if-let* ((error (alist-get 'error reply)))
+         (progn
+           (setf (shepherd-session-status session) 'error
+                 (shepherd-session-last-error session)
+                 (alist-get 'message error))
+           (shepherd--notify session))
+       (shepherd--attach-session session callback session-id method)))))
+
 (defun shepherd-start (directory &optional callback session-id)
-  "Start an omp session in DIRECTORY.
+  "Start an omp session in DIRECTORY, returning it immediately.
 CALLBACK is called with the session once it is ready to take a prompt.
 When SESSION-ID is given, the agent resumes that existing session in
 DIRECTORY instead of creating a new one, which is how a session survives
 an Emacs restart: omp stores transcripts itself, so the id is all that
-needs keeping."
+needs keeping.
+
+A session is usable before its process is ready: prompts sent while it
+initialises are queued on the session and flushed by the handshake, so a
+command that starts a session can send its first prompt without waiting."
   (let* ((default-directory (file-name-as-directory (expand-file-name directory)))
          ;; Stamp creation: a session opened and not yet prompted is new, and
          ;; with no timestamp it would sort into "Older" below chats used
          ;; months ago.
          (session (shepherd-session--create :cwd default-directory
-                                                :status 'starting
-                                                :last-activity (float-time)))
-         (name (format "shepherd:%s" (file-name-nondirectory
-                                 (directory-file-name default-directory))))
-         (process (make-process
-                   :name name
-                   :buffer (generate-new-buffer (format " *%s*" name))
-                   ;; Every flag goes after `acp': that subcommand owns them,
-                   ;; and `--approval-mode' before `acp' is parsed as a global
-                   ;; flag with different semantics.
-                   :command (append (list (shepherd-executable) "acp"
-                                          "--approval-mode"
-                                          (symbol-name shepherd-approval-mode))
-                                    shepherd-extra-arguments)
-                   :coding 'utf-8-unix
-                   :noquery t
-                   :connection-type 'pipe
-                   :filter (lambda (_proc chunk)
-                             (shepherd--process-filter session chunk))
-                   :sentinel (lambda (proc event)
-                               (shepherd--process-sentinel session proc event))
-                   :stderr (make-pipe-process
-                            :name (format "%s-stderr" name)
-                            :noquery t
-                            :filter (lambda (_proc chunk)
-                                      (setf (shepherd-session-stderr session)
-                                            (substring
-                                             (concat (shepherd-session-stderr session)
-                                                     chunk)
-                                             -4000)))))))
-    (setf (shepherd-session-process session) process
-          (shepherd-session-buffer session) (process-buffer process))
+                                            :id session-id
+                                            :status 'starting
+                                            :approval shepherd-approval-mode
+                                            :last-activity (float-time)))
+         (process (shepherd--spawn-process session)))
+    (setf (shepherd-session-process session) process)
+    ;; A name given in this Emacs survives the session being reopened, which
+    ;; is the point of naming it: the store still has the old title.
+    (shepherd--restore-rename session)
     (push session shepherd--sessions)
-    (shepherd--request
-     session "initialize"
-     `((protocolVersion . ,shepherd--protocol-version)
-       (clientInfo . ((name . "shepherd")
-                      (version . "0.1.0"))))
-     (lambda (reply)
-       (if-let* ((error (alist-get 'error reply)))
-           (progn
-             (setf (shepherd-session-status session) 'error
-                   (shepherd-session-last-error session)
-                   (alist-get 'message error))
-             (shepherd--notify session))
-         (shepherd--attach-session session callback session-id))))
+    (shepherd--handshake session callback session-id "session/load")
     session))
 
-(defun shepherd--attach-session (session callback &optional session-id)
+(defun shepherd-restart (session approval &optional callback)
+  "Restart SESSION's process with APPROVAL, calling CALLBACK when ready.
+omp reads `--approval-mode' once, at startup, and exposes no ACP option for
+it, so this is the only way to change it.  The conversation is picked up
+again with `session/resume', which keeps it without replaying it into the
+transcript that is already on screen.
+
+The new process is created before the old one is deleted, so a failed
+restart leaves SESSION usable rather than dead."
+  (unless (eq (shepherd-session-status session) 'idle)
+    (user-error "Cannot change approval mode while the session is busy"))
+  (unless (memq approval '(always-ask always-ask-cached write yolo))
+    (user-error "Unknown approval mode: %s" approval))
+  (let* ((old (shepherd-session-process session))
+         ;; Captured before spawning, because spawning installs the new
+         ;; process's own buffer in this slot; killing the slot afterwards
+         ;; would delete the fresh process's output buffer.
+         (old-buffer (shepherd-session-proc-buffer session))
+         (session-id (shepherd-session-id session))
+         (process (shepherd--spawn-process session)))
+    ;; Replace the slot first: the sentinel ignores events from a process
+    ;; that is no longer SESSION's, and it fires synchronously here.
+    (setf (shepherd-session-process session) process
+          ;; A clean handshake: nothing from the old process is pending, and
+          ;; nothing from it will answer.
+          (shepherd-session-pending session) (make-hash-table :test #'eq)
+          (shepherd-session-tool-blocks session) (make-hash-table :test #'equal)
+          (shepherd-session-status session) 'starting
+          (shepherd-session-approval session) approval)
+    (when (process-live-p old) (delete-process old))
+    (when (buffer-live-p old-buffer) (kill-buffer old-buffer))
+    (shepherd--add-notice session (format "approval mode: %s" approval))
+    (shepherd--handshake session callback session-id "session/resume")
+    session))
+
+(defun shepherd--attach-session (session callback &optional session-id method)
   "Attach SESSION to SESSION-ID, or create a new one, then call CALLBACK.
 
-Resuming uses `session/load' rather than `session/resume': load replays
-the stored conversation as `session/update' notifications, so the
-transcript is rebuilt in the buffer, and every replay arrives before the
-request is answered -- 2100 updates landed ahead of the reply on a large
-session -- which means nothing else has to wait for them."
+Attaching to a stored session uses `session/load' by default: load replays
+the conversation as `session/update' notifications, so the transcript is
+rebuilt from it, and every replay arrives before the request is answered --
+2100 updates landed ahead of the reply on a large session -- which means
+nothing else has to wait for them.
+
+METHOD overrides that choice.  A restart passes `session/resume', which
+picks the conversation up without replaying it: the blocks it would replay
+are already in the transcript, and a second copy is the only thing the user
+would see."
   (shepherd--request
-   session (if session-id "session/load" "session/new")
+   session (if session-id (or method "session/load") "session/new")
    (if session-id
        `((sessionId . ,session-id)
          (cwd . ,(shepherd-session-cwd session))
@@ -764,16 +871,21 @@ session -- which means nothing else has to wait for them."
       ((alist-get 'error reply)
        (setf (shepherd-session-status session) 'error
              (shepherd-session-last-error session)
-             (alist-get 'message (alist-get 'error reply)))
-       (shepherd--notify session))
+             (alist-get 'message (alist-get 'error reply))))
       (t
        (setf (shepherd-session-id session)
              (or (alist-get 'sessionId (alist-get 'result reply)) session-id)
              (shepherd-session-status session) 'idle)
        (shepherd--store-config-options
         session (alist-get 'configOptions (alist-get 'result reply)))
-       (shepherd--notify session)
-       (when callback (funcall callback session)))))))
+       ;; A stored session's own title comes from the agent's files; a live
+       ;; one is named after its first prompt below.
+       (when (and session-id (not (shepherd-session-user-titled session)))
+         (shepherd--apply-stored-title session session-id))))
+     (shepherd--notify session)
+     ;; Prompts typed before the process was ready go out now, in order.
+     (shepherd--flush-queued session)
+     (when callback (funcall callback session)))))
 
 (defun shepherd-busy-p (session)
   "Return non-nil when SESSION is mid-turn.
@@ -786,23 +898,31 @@ commentary for why no file-based signal is trustworthy."
              methods)))
 
 (defun shepherd-send-prompt (session text &optional callback)
-  "Send TEXT as the next prompt to SESSION.
+  "Send TEXT as the next prompt to SESSION, or queue it.
 CALLBACK is called with the session when the turn ends.
 
-When a turn is already running the text cannot be steered into it: omp
-cancels the running turn and starts over on a second `session/prompt', so
-it is queued instead and flushed when the turn ends.  See
-`shepherd-steer-cancel' for taking it back."
-  (if (eq (shepherd-session-status session) 'idle)
-      (shepherd--send-prompt-now session text callback)
+Two cases queue instead of sending.  Before the handshake completes there
+is no session id yet, so `session/prompt' would be rejected; the prompt is
+held on the session and flushed by the handshake.  During a turn, omp
+cancels it and starts over on a second `session/prompt', so the text is
+held here and flushed when the turn ends.  `shepherd-steer-cancel' takes a
+queued prompt back."
+  (cond
+   ((eq (shepherd-session-status session) 'idle)
+    (shepherd--send-prompt-now session text callback))
+   (t
+    ;; One slot: the newest prompt wins, which is what a single queue entry
+    ;; can honestly promise.  The echo says so rather than silently dropping
+    ;; the earlier text.
+    (when (shepherd-session-queued-steer session)
+      (shepherd--add-notice
+       session (format "replaced a queued prompt: %s"
+                       (shepherd-session-queued-steer session))))
     (setf (shepherd-session-queued-steer session) text)
-    ;; Echo it once, marked queued.  The flush edits this line rather than
-    ;; echoing the text again, so the transcript does not show the same
-    ;; prompt twice.
-    (shepherd--insert-transcript
-     session (format "\n> %s   [queued]\n" text) 'font-lock-comment-face)
+    (let ((block (shepherd--start-prompt-block session text)))
+      (setf (shepherd-block-extra block) 'queued))
     (shepherd--notify session)
-    session))
+    session)))
 
 (defun shepherd-steer-cancel (session)
   "Take back the queued prompt for SESSION, returning it.
@@ -811,6 +931,7 @@ The caller re-enters it for editing; nothing is sent."
     (unless queued
       (user-error "Nothing queued for this session"))
     (setf (shepherd-session-queued-steer session) nil)
+    (shepherd--drop-queued-echo session)
     (shepherd--notify session)
     queued))
 
@@ -823,42 +944,46 @@ The caller re-enters it for editing; nothing is sent."
     (unless (string-empty-p edited)
       (shepherd-send-prompt session edited))))
 
-(defun shepherd--flush-steer (session)
-  "Send SESSION's queued prompt, if the turn has ended."
+(defun shepherd--drop-queued-echo (session)
+  "Remove the queued prompt's echo from SESSION's transcript.
+The echo was provisional: the prompt never went out, and leaving it in a
+transcript that is otherwise a log of what happened would claim it did."
+  (let ((blocks (seq-remove (lambda (block)
+                              (eq (shepherd-block-extra block) 'queued))
+                            (shepherd-session-blocks session))))
+    (setf (shepherd-session-blocks session) blocks)
+    (shepherd-view-refresh session)))
+
+(defun shepherd--flush-queued (session)
+  "Send SESSION's queued prompt, if the session is ready for it.
+Also marks the echo as sent rather than queued, since the flush edits that
+block instead of echoing the text a second time."
   (when (and (shepherd-session-queued-steer session)
-             (eq (shepherd-session-status session) 'idle))
+             (eq (shepherd-session-status session) 'idle)
+             (shepherd-session-id session))
     (let ((text (shepherd-session-queued-steer session)))
       (setf (shepherd-session-queued-steer session) nil)
-      ;; Drop the [queued] marker from the line already in the transcript,
-      ;; then send without echoing again.
-      (shepherd--clear-queued-marker session)
+      (dolist (block (shepherd-session-blocks session))
+        (when (eq (shepherd-block-extra block) 'queued)
+          (setf (shepherd-block-extra block) nil)))
       (shepherd--send-prompt-now session text nil t))))
-
-(defun shepherd--clear-queued-marker (session)
-  "Remove the queued marker from SESSION's transcript, if present."
-  (let ((buffer (shepherd-session-buffer session)))
-    (when (buffer-live-p buffer)
-      (with-current-buffer buffer
-        (let ((inhibit-read-only t))
-          (save-excursion
-            (goto-char (point-min))
-            (while (re-search-forward "   \\[queued\\]$" nil t)
-              (replace-match "" t t))))))))
 
 (defun shepherd--send-prompt-now (session text &optional callback no-echo)
   "Send TEXT to SESSION immediately, which must be idle.
-CALLBACK runs when the turn ends.  Split from `shepherd-send-prompt'
-so the queued path can bypass the queue without recursing.  NO-ECHO skips
-the transcript echo, for a prompt already shown as queued."
+CALLBACK runs when the turn ends.  Split from `shepherd-send-prompt' so the
+queued path can bypass the queue without recursing.  NO-ECHO skips the
+transcript echo, for a prompt already shown as queued."
   (unless (eq (shepherd-session-status session) 'idle)
     (user-error "Session is not ready (status: %s)"
                 (shepherd-session-status session)))
-  (setf (shepherd-session-output session) ""
-        (shepherd-session-status session) 'busy
+  (setf (shepherd-session-status session) 'busy
         (shepherd-session-last-activity session) (float-time)
         (shepherd-session-turn-started session) (float-time)
         ;; A new turn starts with a clean slate of the files it touches.
         (shepherd-session-locations session) nil)
+  (when (and (not (shepherd-session-title session))
+             (not (shepherd-session-user-titled session)))
+    (setf (shepherd-session-title session) (shepherd-provisional-title text)))
   ;; Record the question here rather than in the command that sent it, so
   ;; every entry point -- the transcript, the list, and the project command
   ;; -- leaves the prompt visible above its answer.
@@ -877,30 +1002,204 @@ the transcript echo, for a prompt already shown as queued."
              (alist-get 'message (alist-get 'error reply))))
       (t
        (setf (shepherd-session-status session) 'idle
-             ;; The turn is over: nothing more streams into that section,
-             ;; so it must not capture the next prompt echo.
-             (shepherd-session-open-block session) nil
              (shepherd-session-turn-started session) nil)))
+     ;; Nothing more streams into the turn's last block, so it can be
+     ;; finalised: fontified as markdown, folded if it is tool output.
+     (when-let* ((block (shepherd--close-block session)))
+       (shepherd-view-block-finished session block))
      (shepherd--notify session)
      (run-hook-with-args 'shepherd-turn-finished-hook session)
      ;; A held prompt goes out now, while the session is idle.
-     (shepherd--flush-steer session)
+     (shepherd--flush-queued session)
      (when callback (funcall callback session)))))
 
 (defun shepherd-stop (session)
-  "Stop SESSION's process and drop it from the list."
+  "Stop SESSION's process and drop it from the list.
+The transcript blocks are kept: the session row is removed, but a view that
+is still open keeps showing the conversation that happened."
+  ;; The status is set before the process dies so the sentinel treats the
+  ;; kill as intended rather than as a crash; it checks the status when it
+  ;; runs, and deleting the process runs it synchronously.
+  (setf (shepherd-session-status session) 'stopped)
   (when-let* ((process (shepherd-session-process session)))
     (when (process-live-p process)
       (delete-process process)))
+  (let ((buffer (shepherd-session-proc-buffer session)))
+    (when (buffer-live-p buffer) (kill-buffer buffer)))
   (setq shepherd--sessions
         (delq session shepherd--sessions))
   (shepherd--notify session))
 
 (defun shepherd--notify (session)
-  "Run `shepherd-turn-hook' for SESSION, with its buffer current."
-  (when (buffer-live-p (shepherd-session-buffer session))
-    (with-current-buffer (shepherd-session-buffer session)
+  "Run `shepherd-turn-hook' for SESSION, with its view current when open.
+The hook receives the buffer it should update and is run in it, but the
+view is optional: with no window open there is nothing to redraw, and the
+process keeps writing to blocks regardless."
+  (let ((buffer (shepherd-session-buffer session)))
+    (if (buffer-live-p buffer)
+        (with-current-buffer buffer
+          (run-hook-with-args 'shepherd-turn-hook session))
       (run-hook-with-args 'shepherd-turn-hook session))))
+
+;;; Titles
+
+;; A session with no name is a session you cannot find again, and omp's
+;; `session/list' reply carries no title: only ids, directories and
+;; timestamps.  The names exist in the transcripts themselves, as a `title'
+;; record at the head of each jsonl file, so they have to be read from there.
+;;
+;; Three sources, in order: a name the user gave, the agent's own stored
+;; title, then the first line of the first prompt.  The provisional title is
+;; what makes a brand new session identifiable in the list before the agent
+;; has had a turn to name it.
+
+(defconst shepherd-title-limit 40
+  "Characters kept from a prompt in a provisional session title.
+Long enough to tell two prompts apart, short enough for a list row.")
+
+(defun shepherd-provisional-title (text)
+  "Return TEXT's first non-blank line, clipped, as a session title."
+  (let* ((line (or (cl-find-if (lambda (line) (not (string-empty-p (string-trim line))))
+                                (split-string (or text "") "\n"))
+                   ""))
+         (trimmed (string-trim line)))
+    (if (> (length trimmed) shepherd-title-limit)
+        (concat (substring trimmed 0 shepherd-title-limit) "…")
+      trimmed)))
+
+(defun shepherd-session-label (session)
+  "Return SESSION's display name.
+Falls back to the directory's name before the first prompt has been sent."
+  (or (shepherd-session-title session)
+      (shepherd--short-name session)))
+
+(defvar shepherd--session-file-cache nil
+  "Cached (SESSION-ID . FILE) alist for the agent's store.
+Building it walks every project directory once; doing that per session id
+made listing 50 sessions take most of a second.")
+
+(defun shepherd--session-file-index (&optional refresh)
+  "Return an alist of session id to transcript file under the store.
+The id is the file name's tail after the last underscore, which is what omp
+writes; nothing else identifies the session.
+REFRESH rebuilds the cache instead of reading it."
+  (or (and (not refresh) shepherd--session-file-cache)
+      (setq shepherd--session-file-cache
+            (let ((root (file-name-as-directory (expand-file-name
+                                                 shepherd-sessions-root)))
+                  index)
+              (dolist (project (ignore-errors (directory-files root t "\\`[^.]" t)))
+                (when (file-directory-p project)
+                  (dolist (file (ignore-errors (directory-files project t "\\.jsonl\\'" t)))
+                    (let* ((base (file-name-nondirectory file))
+                           (underscore (cl-position ?_ base :from-end t)))
+                      (when underscore
+                        (let ((id (substring base (1+ underscore) -6)))
+                          (unless (assoc id index)
+                            (push (cons id file) index))))))))
+              index))))
+
+(defun shepherd--session-file (session-id)
+  "Return the transcript file omp stores for SESSION-ID, or nil."
+  (when (and session-id (stringp session-id) (not (string-empty-p session-id))
+             (not (string-match-p "[/\\]" session-id)))
+    (cdr (assoc session-id (shepherd--session-file-index)))))
+
+(defun shepherd--read-session-head (file &optional from end)
+  "Return FILE's text between FROM and END, defaulting to its first block."
+  (when (file-regular-p file)
+    (with-temp-buffer
+      (insert-file-contents file nil (or from 0) end)
+      (buffer-string))))
+
+(defun shepherd--first-prompt-title (file)
+  "Return a title taken from FILE's first user message, or nil.
+A stored session usually has no `title' record: omp leaves the field empty
+and interesting names come from a client that generates them.  The first
+thing the user asked is the next best name, and it is already in the file."
+  (let ((lines (split-string (or (shepherd--read-session-head file 0 65536) "")
+                             "\n" t)))
+    (cl-loop for line in lines
+             for record = (condition-case nil
+                              (json-parse-string line :object-type 'alist
+                                                       :null-object nil
+                                                       :false-object nil)
+                            (error nil))
+             when (equal (alist-get 'type record) "message")
+             when (equal (alist-get 'role (alist-get 'message record)) "user")
+             return (shepherd-provisional-title
+                     (mapconcat (lambda (block)
+                                  (or (alist-get 'text block) ""))
+                                (append (alist-get 'content
+                                                   (alist-get 'message record))
+                                        nil)
+                                " ")))))
+
+(defun shepherd--title-record (file)
+  "Return the non-empty `title' record at FILE's head, or nil."
+  (when-let* ((head (shepherd--read-session-head file 0 4096))
+              (line (car (split-string head "\n")))
+              (record (condition-case nil
+                          (json-parse-string line :object-type 'alist
+                                                   :null-object nil
+                                                   :false-object nil)
+                        (error nil))))
+    (when (equal (alist-get 'type record) "title")
+      (let ((title (alist-get 'title record)))
+        (and (stringp title) (not (string-empty-p title)) title)))))
+
+(defun shepherd-stored-title (session-id)
+  "Return a display name for SESSION-ID from the agent's store, or nil.
+Prefers the `title' record omp wrote, and falls back to the first user
+message.  Only the head of the file is read: the record is its first line,
+and these files run to tens of megabytes.
+
+The fallback matters more than it looks: omp leaves the title empty unless
+something names the session, so a store full of chats otherwise shows as a
+column of ids."
+  (when-let* ((file (shepherd--session-file session-id)))
+    (or (shepherd--title-record file)
+        (shepherd--first-prompt-title file))))
+
+(defun shepherd--apply-stored-title (session session-id)
+  "Set SESSION's title from SESSION-ID's stored record, if it has one.
+Does nothing when the user named the session, which outranks the agent."
+  (when-let* ((title (shepherd-stored-title session-id)))
+    (unless (shepherd-session-user-titled session)
+      (setf (shepherd-session-title session) title))))
+
+(defvar shepherd--renamed (make-hash-table :test #'equal)
+  "Session id -> a name the user gave it in this Emacs.
+omp's store is the agent's, and rewriting its transcript to rename a
+conversation is not something a client should do; a name given here
+therefore lives here and is applied on top of the stored one.")
+
+(defun shepherd-rename-session (session name)
+  "Name SESSION NAME, which outranks the agent's automatic title."
+  (interactive
+   (let ((session (shepherd--current-session)))
+     (list session
+           (read-string "Session name: "
+                        (or (shepherd-session-title session) "")))))
+  (if (string-empty-p (string-trim name))
+      ;; Clearing the name returns the session to the agent's own title.
+      (progn
+        (setf (shepherd-session-user-titled session) nil)
+        (puthash (shepherd-session-id session) nil shepherd--renamed)
+        (setf (shepherd-session-title session) nil)
+        (shepherd--apply-stored-title session (shepherd-session-id session)))
+    (let ((trimmed (string-trim name)))
+      (setf (shepherd-session-title session) trimmed
+            (shepherd-session-user-titled session) t)
+      (puthash (shepherd-session-id session) trimmed shepherd--renamed)))
+  (shepherd--notify session)
+  (shepherd-session-title session))
+
+(defun shepherd--restore-rename (session)
+  "Apply a rename this Emacs session remembers for SESSION."
+  (when-let* ((name (gethash (shepherd-session-id session) shepherd--renamed)))
+    (setf (shepherd-session-title session) name
+          (shepherd-session-user-titled session) t)))
 
 ;;; Persistence
 
@@ -987,7 +1286,11 @@ complete message and delete it, losing the reply entirely."
 (defun shepherd--collect-list-line (line result)
   "Return sessions parsed from LINE, or RESULT unchanged.
 Only the `session/list' reply carries a sessions array, so every other
-line is ignored."
+line is ignored.
+
+The reply has no titles, so each entry's title is read from the agent's
+transcript file.  A rename made in this Emacs wins over both, since it is
+the only name the user chose."
   (let ((message (condition-case nil
                      (json-parse-string line :object-type 'alist
                                              :null-object nil
@@ -996,13 +1299,17 @@ line is ignored."
     (if-let* ((sessions (alist-get 'sessions (alist-get 'result message))))
         ;; JSON arrays parse as vectors, so convert before walking.
         (mapcar (lambda (entry)
-                  (list :id (alist-get 'sessionId entry)
-                        :cwd (alist-get 'cwd entry)
-                        :title ""
-                        :updated (shepherd--parse-timestamp
-                                  (alist-get 'updatedAt entry))
-                        :count (alist-get 'messageCount
-                                          (alist-get '_meta entry))))
+                  (let ((id (alist-get 'sessionId entry)))
+                    (list :id id
+                          :cwd (alist-get 'cwd entry)
+                          :title (or (gethash id shepherd--renamed)
+                                     (shepherd-stored-title id)
+                                     "")
+                          :local nil
+                          :updated (shepherd--parse-timestamp
+                                    (alist-get 'updatedAt entry))
+                          :count (alist-get 'messageCount
+                                            (alist-get '_meta entry)))))
                 (append sessions nil))
       result)))
 
@@ -1023,23 +1330,44 @@ line is ignored."
   "Cached session list, so one command spawns at most one agent process.
 Bound to nil by the command that needs the list.")
 
+(defcustom shepherd-recorded-cache-seconds 30
+  "How long a fetched session list stays usable.
+`session/list' costs one short-lived agent process, so a completion table
+cannot repeat it; but the list must also reflect a session started since,
+which is why this expires rather than living for the Emacs session."
+  :type 'number)
+
+(defvar shepherd--recorded-stamp 0
+  "Float time the cached session list was fetched.")
+
+(defun shepherd--recorded-cached ()
+  "Return the cached session list if it is still fresh, else nil.
+Never fetches: callers on a redisplay path must not spawn a process."
+  (and shepherd--recorded-cache
+       (< (- (float-time) shepherd--recorded-stamp)
+          shepherd-recorded-cache-seconds)
+       shepherd--recorded-cache))
+
 (defun shepherd-recorded (&optional refresh)
   "Return the agent's stored sessions, newest first.
 omp owns the transcripts and reports them over `session/list', so that is
 the only source: a second, Emacs-side record would drift, keep offering
 sessions deleted from omp's store, and overwrite the agent's timestamps.
 Pass REFRESH to bypass the cache."
-  (or (and (not refresh) shepherd--recorded-cache)
-      (setq shepherd--recorded-cache
-            (condition-case err
-                (sort (shepherd-agent-sessions)
-                      (lambda (a b)
-                        (> (or (plist-get a :updated) 0)
-                           (or (plist-get b :updated) 0))))
-              (error
-               (message "shepherd: could not list the agent's sessions: %s"
-                        (cadr err))
-               nil)))))
+  (if (and (not refresh) (shepherd--recorded-cached))
+      shepherd--recorded-cache
+    (setq shepherd--recorded-cache
+          (condition-case err
+              (sort (shepherd-agent-sessions)
+                    (lambda (a b)
+                      (> (or (plist-get a :updated) 0)
+                         (or (plist-get b :updated) 0))))
+            (error
+             (message "shepherd: could not list the agent's sessions: %s"
+                      (cadr err))
+             nil))
+          shepherd--recorded-stamp (float-time))
+    shepherd--recorded-cache))
 
 (provide 'shepherd-core)
 ;;; shepherd-core.el ends here

@@ -52,12 +52,6 @@
   :group 'tools
   :prefix "shepherd-")
 
-(defcustom shepherd-sessions-root (expand-file-name "~/.omp/agent/sessions")
-  "Directory where omp stores its session transcripts.
-Each project gets a subdirectory and each session a `<timestamp>_<id>.jsonl'
-file there, beside a directory of the same stem."
-  :type 'directory)
-
 (defconst shepherd-costs--supported-version 3
   "Newest session-file version whose records this reader understands.
 omp writes version 3 today.  A newer version may move the fields read here, so

@@ -31,6 +31,7 @@
 (require 'shepherd-core)
 
 (declare-function shepherd--current-session "shepherd" ())
+(declare-function shepherd-view-refresh "shepherd" (session))
 
 
 (defgroup shepherd nil
@@ -38,10 +39,11 @@
   :group 'tools
   :prefix "shepherd-")
 
-(defconst shepherd-plan-section-property 'shepherd-plan-section
-  "Text property tagging a rendered plan, so a re-render can delete it.")
-
-;;; Reading the plan
+(defconst shepherd-plan-block-extra 'plan
+  "Tag marking a transcript block as the rendered plan.
+The plan is one block rather than a section appended to the buffer: an
+update replaces the block's text, and the view re-renders that block, so
+the reader never sees two checklists.")
 
 (defun shepherd-plan-entries (session)
   "Return SESSION's plan as a list of plists.
@@ -69,86 +71,58 @@ plan, which makes text matching pick the wrong one."
                         :test #'equal)
               (length entries)))))
 
-;;; Rendering the plan
-
 (defun shepherd--plan-line (entry index current)
-  "Return a propertized line for plan ENTRY at INDEX, marking CURRENT.
+  "Return a line for plan ENTRY at INDEX, marking CURRENT.
 CURRENT is the (INDEX . ENTRY) pair from `shepherd-plan-current'.  The
 marker column is padded on every line so the checkboxes line up, which is
 what makes a long plan scannable at a glance."
   (let* ((completed (equal "completed" (plist-get entry :status)))
          (is-current (and current (= (car current) index)))
-         (face (cond (is-current 'bold)
-                     (completed 'shepherd-reasoning)))
          (text (concat (if is-current "→ " "  ")
-                       (if completed "[X] " "[ ] ")
+                       (if completed "[x] " "[ ] ")
                        (or (plist-get entry :content) "")
                        "\n")))
-    (if face (propertize text 'face face) text)))
-
-(defun shepherd--insert-plan-section (title lines)
-  "Insert TITLE and LINES as a section at point.
-`magit-section' is optional, so the form is evaluated rather than called:
-without the library a macro cannot be expanded, and the byte-compiler
-would turn the form into a call to a function that does not exist.  The
-fallback is a bold title, which is all the transcript can do without it.
-
-The plan is wrapped in a throwaway root section because `magit-insert-section'
-makes the first section of a buffer the implicit root and then skips the text
-properties on it -- so a plan inserted as the first section would render, but
-not be a section, and could neither fold nor be found."
-  (if (require 'magit-section nil t)
-      (eval `(magit-insert-section (shepherd-plan-root nil nil)
-               (magit-insert-section (shepherd-plan nil nil)
-                 (magit-insert-heading ,title)
-                 (insert ,(apply #'concat lines))))
-            t)
-    (insert (propertize (concat title "\n") 'face 'bold))
-    (insert (apply #'concat lines))))
-
-(defun shepherd--remove-plan-section ()
-  "Delete every previously rendered plan in the current buffer, if any.
-Loops rather than deleting one region, so that text tagged twice -- by an
-older version, or by a render that ran twice -- cannot survive as rubble."
-  (let ((start (text-property-not-all (point-min) (point-max)
-                                      shepherd-plan-section-property nil)))
-    (while start
-      (delete-region start
-                     (next-single-property-change
-                      start shepherd-plan-section-property nil (point-max)))
-      (setq start (text-property-not-all (point-min) (point-max)
-                                         shepherd-plan-section-property nil)))))
+    (cond (is-current (propertize text 'face 'bold))
+          (completed (propertize text 'face 'shepherd-reasoning))
+          (t text))))
 
 (defun shepherd-insert-plan (&optional session)
-  "Render SESSION's plan at the end of its transcript.
-The previous rendering is removed first, so this is safe to call on every
-plan update.  With no plan, or an empty one, nothing is shown: an empty
-checklist is noise, and a stale one would lie."
+  "Render SESSION's plan into its transcript as one block.
+The block's text is replaced on every update, so the list the agent sends
+each time does not pile up as near-identical checklists.  With no plan, or
+an empty one, the block is removed: an empty checklist is noise, and a
+stale one would lie."
   (interactive (list (shepherd--current-session)))
-  (let ((buffer (shepherd-session-buffer session)))
-    (when (buffer-live-p buffer)
-      (with-current-buffer buffer
-        (let ((inhibit-read-only t)
-              (at-end (= (point) (point-max)))
-              (entries (shepherd-plan-entries session))
-              (current (shepherd-plan-current session)))
-          (shepherd--remove-plan-section)
-          (when entries
-            (save-excursion
-              (goto-char (point-max))
-              (let ((start (point)))
-                (unless (or (= start (point-min)) (eq (char-before start) ?\n))
-                  (insert "\n"))
-                (shepherd--insert-plan-section
-                 (shepherd-plan-summary session)
-                 (cl-loop for entry in entries
-                          for index from 0
-                          collect (shepherd--plan-line entry index current)))
-                ;; Tagged from START so that deleting the section also drops
-                ;; the blank line it was separated with, leaving no rubble.
-                (put-text-property start (point)
-                                   shepherd-plan-section-property t))))
-          (when at-end (goto-char (point-max))))))))
+  (let* ((entries (shepherd-plan-entries session))
+         (current (shepherd-plan-current session))
+         (block (cl-find-if (lambda (block)
+                              (eq (shepherd-block-extra block) 'plan))
+                            (shepherd-session-blocks session))))
+    (cond
+     ((null entries)
+      (when block
+        (setf (shepherd-session-blocks session)
+              (delq block (shepherd-session-blocks session)))
+        (shepherd-view-refresh session)))
+     (t
+      (let ((text (concat (shepherd-plan-summary session) "\n"
+                          (mapconcat (lambda (entry)
+                                       (shepherd--plan-line
+                                        entry
+                                        (cl-position entry entries :test #'eq)
+                                        current))
+                                     entries ""))))
+        (if block
+            (progn
+              (shepherd--replace-block-text block text)
+              (shepherd-view-refresh session))
+          ;; The plan is a row in the transcript like any other, so a turn
+          ;; shows it where the agent sent it rather than at the buffer's end.
+          (let ((block (shepherd--start-block session 'plan nil)))
+            (setf (shepherd-block-extra block) 'plan
+                  (shepherd-block-title block) "Plan")
+            (shepherd--replace-block-text block text)
+            (shepherd-view-refresh session))))))))
 
 ;;; Slash commands
 

@@ -18,84 +18,129 @@ inferred from files on disk.
   `M-x shepherd-new` with a directory) and open its transcript.  The root
   comes from `projectile-project-root` when projectile is loaded, then
   `project-current`, then the directory itself.
-- `M-x shepherd-list` — a buffer of every session, busy ones first, with
-  turn state and accumulated cost.
-- `M-x shepherd-send` in a transcript buffer, or `s` in the list buffer,
-  sends a prompt.
+- `M-x shepherd-switch` — go to any session, live or stored, from one
+  completion table.  A live one opens; a stored one is resumed in its own
+  directory with its history replayed.  This is the command to reach for
+  when you do not remember which buffer a chat was in.
+- `M-x shepherd-list` — a buffer of the live sessions, grouped by
+  attention and then by day, with turn state, title, directory, model,
+  approval mode, cost and a live elapsed timer.
+- `M-x shepherd-resume` — the stored-sessions-only path, kept for when
+  the list is what you want.
+- `M-x shepherd-send` in a transcript buffer sends a prompt.
 - `M-x shepherd-send-to-project` starts a session and sends a prompt in
   one step.
-- `M-x shepherd-switch-model` changes the model for the current session,
-  completing over the agent's own list.
-- `M-x shepherd-switch-thinking` does the same for the thinking level.
-- `M-x shepherd-switch-mode` switches between `default`, which runs
-  tools, and `plan`, which drafts a plan first.
-- `M-x shepherd-resume` reopens any session omp has stored, in its
-  project directory, with the conversation replayed into the transcript.
-  The list comes from the agent's own `session/list`, so it includes
-  sessions started outside Emacs, and it refreshes each time the command
-  runs.
+- `M-x shepherd-rename-session` names the current session.  A name given
+  here outranks the agent's own title.
+- `M-x shepherd-switch-model`, `shepherd-switch-thinking`,
+  `shepherd-switch-mode` change the model, thinking level and agent mode,
+  completing over the agent's own lists.
+- `M-x shepherd-switch-approval` restarts the session's process under a
+  different `--approval-mode`.  omp has no ACP option for it, so this is
+  the only way; the conversation is picked up with `session/resume` and
+  nothing is replayed.
 
-In the sessions list: `RET` opens a transcript, `r` resumes a recorded
-session, `k` stops a session, `g` refreshes.  Sessions are grouped by
-attention and then by day, with a live elapsed timer on running ones.
+In the sessions list: `RET` opens a transcript, `s` switches over
+everything live or stored, `r` resumes a stored session, `R` renames,
+`a` changes the approval mode, `k` stops a session, `g` refreshes.
 
 In a transcript: `RET`/`i` sends a prompt (typing `/` on its own completes
 the agent's slash commands), `m` switches the model, `t` the thinking
-level, `M` the agent mode, `d` opens the agent's edit diff, `D` the repo's
-own diff, `o` visits the file the turn touched, `C-c s` takes back a
-queued prompt, `TAB` folds the section at point, `S-TAB` folds or unfolds
-all of them, `q` buries it.
+level, `M` the agent mode, `a` the approval mode, `r` renames, `d` opens
+the agent's edit diff, `D` the repo's own diff, `o` visits the file the
+turn touched, `C-c s` takes back a queued prompt, `C-c n`/`C-c b` jump
+between prompts, `TAB` folds the block at point, `S-TAB` folds or unfolds
+all of them, `l` shows the session list, `q` buries the transcript.
 
 A prompt sent while a turn is running is queued, not sent: ACP has no
 steering, and a second `session/prompt` mid-turn makes omp cancel the
-running turn.  The queued text goes out when the turn ends.
+running turn.  The queued text goes out when the turn ends, and the row
+that shows it says `[queued]`.  A prompt typed before the process has
+finished its handshake is queued the same way and flushed by it.
 
-The transcript groups streamed output into sections — reasoning, response,
-tool calls — so `TAB` can collapse a long chain of thought down to its
-heading while leaving the answer visible.
+## The transcript
 
-Reasoning renders in a muted grey and your own prompts get a tinted, bold
-background, via the `shepherd-reasoning` and `shepherd-prompt`
-faces.  They deliberately do not inherit font-lock faces: themes disagree
-about those, and leuven paints `font-lock-doc-face` green.
+The transcript is a list of blocks on the session, and the buffer is a
+projection of them.  That split is what makes closing a window harmless:
+the process keeps appending to blocks whether or not anything displays
+them, so a closed view loses nothing and reopening it rebuilds the
+conversation without asking the agent to replay it.
 
-The mode line shows turn state, agent mode, model, thinking level and the
-session's cost, and stays live while a turn runs.
+Rendering follows Zen rather than the default Emacs look:
+
+- A prompt is a tinted block with an accent edge down its left side, so a
+  question is recognisable at a glance without reading it.
+- Reasoning is a grey row folded to a one-line preview of what the agent
+  is thinking.  It is the agent talking to itself; a turn is unreadable
+  when every chain of thought is open.
+- A tool call is a heading — its kind and title — with monospace output.
+  Any output at all arrives folded, because a command that printed
+  anything is already taller than its own heading.
+- The answer is the only prose, and it is rendered as markdown: headings,
+  emphasis, lists, inline code and fenced blocks all get faces.
+
+Markdown is parsed only once a block has stopped growing — on a short idle
+timer during a turn, and at the end of it.  Parsing mid-word produces
+garbage (half a code fence turns the rest of the answer into a literal
+block), so the streaming text is plain and settled text is rendered.
+
+Reasoning and prompt colours come from the `shepherd-reasoning`,
+`shepherd-prompt`, `shepherd-prompt-edge` and `shepherd-tool` faces.
+They deliberately do not inherit font-lock faces: themes disagree about
+those, and leuven paints `font-lock-doc-face` green.
+
+The mode line shows turn state, the session's title, agent mode, model,
+thinking level, approval mode, a live timer and the session's cost.
 
 Both modes use evil's Emacs state, so a global `evil-mode` does not
 shadow those keys.
 
+## Titles
+
+A session with no name is a session you cannot find again, and omp's
+`session/list` reply carries no title: only ids, directories and
+timestamps.  Names are resolved in three steps, in order:
+
+1. a name given with `shepherd-rename-session` (kept in this Emacs),
+2. the `title` record omp writes at the head of the session's jsonl,
+3. the first thing you asked in that session.
+
+Only the head of the file is read; these files run to tens of megabytes.
+
 ## Approvals
 
-omp asks before running commands or writing files, and a client that
-ignores the request hangs the turn.  `shepherd-permission-action`
-controls the answer:
+omp asks before running commands, and a client that ignores the request
+hangs the turn.  `shepherd-permission-action` controls the answer:
 
 - `ask` (default) — a `y-or-n-p` prompt names the tool and the project
 - `approve` — allow once, no prompt
 - `cancel` — reject immediately
 
-`shepherd-approval-mode` is passed to omp as `--approval-mode`:
-`write` (default), `always-ask`, `always-ask-cached` or `yolo`.
+`shepherd-approval-mode` is what new sessions are started with, and is
+passed to omp as `--approval-mode`: `yolo` (default), `write`,
+`always-ask-cached` or `always-ask`.
 
-Note that omp 18 only asks about shell commands.  Under `always-ask` it
-denies file writes itself without sending a request, so a client cannot
-approve them; `write` is the default for that reason.
+`yolo` is the default because the point of the tool is to run sessions,
+not to answer a prompt per command.  `write` keeps commands asking while
+writes go through; `always-ask` denies file writes itself in omp 18
+without sending a request, so a client cannot approve them.
 
 ## Configuration
 
 ```elisp
 (setq shepherd-executable "/opt/homebrew/bin/omp")       ; default: search exec-path, then mise
-(setq shepherd-approval-mode 'write)                    ; ask less
+(setq shepherd-approval-mode 'yolo)                     ; what new sessions start with
 (setq shepherd-permission-action 'approve)              ; answer yes automatically
 (setq shepherd-extra-arguments '("--model" "@tiny"))      ; appended after `acp'
+(setq shepherd-sessions-root "~/.omp/agent/sessions")   ; where titles and costs are read
 ```
 
 Extra arguments go **after** `acp`, which is where the subcommand parses
 its own flags.
 
 `shepherd-turn-hook` runs on every turn boundary with the session and its
-buffer current, which is where extra UI belongs.
+buffer current, which is where extra UI belongs.  `shepherd-turn-finished-hook`
+fires once per turn, after the status is back to idle.
 
 ## How turn state works
 
@@ -111,12 +156,14 @@ sessions, so neither distinguishes busy from idle.
 ## Scope
 
 Speaks ACP v1 over newline-delimited JSON-RPC on stdio.  Streams assistant
-text, thoughts and tool calls into foldable sections; shows and changes the
-agent's model, thinking level and mode; displays the agent's plan; completes
-its slash commands; queues prompts sent mid-turn; renders edit diffs in
-`diff-mode`; replays a resumed session's history; and reconstructs the agent /
+text, thoughts and tool calls into foldable blocks; renders answers as
+markdown; shows and changes the agent's model, thinking level, mode and
+approval mode; displays the agent's plan; completes its slash commands;
+queues prompts sent mid-turn or before attach; renders edit diffs in
+`diff-mode`; rebuilds a resumed session's history; and reconstructs the agent /
 subagent / advisor cost split from omp's session files, showing it only when it
 reconciles with the total ACP reports.
 
-Not yet done: editing transcripts, a text-property rendering of the transcript
-(it is plain streamed text), and inline image display.
+Not yet done: editing transcripts, inline image display, and syntax
+highlighting inside fenced code blocks (the blocks are tagged, but the
+highlighter is not wired up).
