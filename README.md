@@ -30,7 +30,12 @@ inferred from files on disk.
 
 In the sessions list: `RET` opens a transcript, `k` stops a session, `g`
 refreshes.  In a transcript: `RET`/`i` sends a prompt, `m` switches the
-model, `t` the thinking level, `M` the agent mode, `q` buries it.
+model, `t` the thinking level, `M` the agent mode, `TAB` folds the section
+at point, `S-TAB` folds or unfolds all of them, `q` buries it.
+
+The transcript groups streamed output into sections — reasoning, response,
+tool calls — so `TAB` can collapse a long chain of thought down to its
+heading while leaving the answer visible.
 
 The mode line shows turn state, agent mode, model, thinking level and the
 session's cost, and stays live while a turn runs.

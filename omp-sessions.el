@@ -71,19 +71,95 @@
   "m"   #'omp-sessions-switch-model
   "t"   #'omp-sessions-switch-thinking
   "M"   #'omp-sessions-switch-mode
+  "TAB" #'omp-sessions-toggle-fold
+  "S-TAB" #'omp-sessions-toggle-all-folds
   "g"   #'omp-sessions-refresh-list
   "q"   #'quit-window)
+
+(defun omp-sessions--section-bounds (pos)
+  "Return (START . END) covering the transcript section containing POS.
+Sections are recorded at creation time rather than derived from a text
+property: a `next-single-property-change' walk stops at the end of the
+heading's own text, not at the next heading, so property ranges cannot
+describe a section body that is still being appended to.
+
+Sections are registered newest-first, so the *first* entry whose start is
+at or before POS is the innermost one containing it; taking the last such
+entry would return the top of the transcript instead."
+  (let* ((buffer (current-buffer))
+         (sections (and (boundp 'omp-sessions--sections) omp-sessions--sections))
+         (match (cl-find-if (lambda (section)
+                              (and (eq (plist-get section :buffer) buffer)
+                                   (<= (plist-get section :start) pos)))
+                            sections)))
+    (if match
+        (cons (plist-get match :start) (plist-get match :end))
+      (cons (point-min) (point-max)))))
+
+(defun omp-sessions-toggle-fold (&optional pos)
+  "Fold or unfold the section at POS, defaulting to point.
+Uses `invisible' text properties rather than `outline-mode': a process
+filter appends the transcript, and text properties travel with the text
+they were put on, whereas overlays would have to be moved on every chunk."
+  (interactive)
+  (let* ((pos (or pos (point)))
+         (bounds (omp-sessions--section-bounds pos))
+         (start (car bounds))
+         (end (cdr bounds))
+         (body-start (save-excursion
+                       (goto-char start)
+                       (line-beginning-position 2))))
+    (when (< body-start end)
+      (let ((inhibit-read-only t)
+            (folded (get-text-property body-start 'invisible)))
+        (save-excursion
+          (remove-text-properties body-start end '(invisible nil))
+          (unless folded
+            (put-text-property body-start end 'invisible 'omp-sessions-fold))
+          (remove-text-properties start (line-end-position) '(face nil))
+          (add-face-text-property start (line-end-position)
+                                  (if folded 'default 'bold) nil))))))
+
+(defun omp-sessions-toggle-all-folds ()
+  "Fold or unfold every section in the transcript."
+  (interactive)
+  (let* ((buffer (current-buffer))
+         (sections (cl-remove-if-not (lambda (section)
+                                       (eq (plist-get section :buffer) buffer))
+                                     (reverse omp-sessions--sections)))
+         (starts (mapcar (lambda (section) (plist-get section :start)) sections)))
+    (when starts
+      ;; The first section decides the direction for all of them.
+      (let* ((first (car starts))
+             (folded (save-excursion
+                       (goto-char first)
+                       (get-text-property (line-beginning-position 2) 'invisible))))
+        (dolist (start starts)
+          (unless (eq (and folded t)
+                      (save-excursion
+                        (goto-char start)
+                        (and (get-text-property (line-beginning-position 2)
+                                                'invisible)
+                             t)))
+            (omp-sessions-toggle-fold start)))))))
 
 (define-derived-mode omp-sessions-mode special-mode "omp"
   "Major mode for an omp session transcript.
 
 The transcript is read-only; type a prompt with \\[omp-sessions-send].
 Output streams in while the agent works, and the mode line shows
-whether the session is idle or mid-turn."
+whether the session is idle or mid-turn.
+
+Sections (reasoning, response, tool calls) fold with \\[omp-sessions-toggle-fold]."
   (setq-local omp-sessions--session nil)
   (setq-local truncate-lines nil)
   (setq-local mode-line-process
-              '(:eval (omp-sessions--mode-line-status omp-sessions--session))))
+              '(:eval (omp-sessions--mode-line-status omp-sessions--session)))
+  ;; `invisible' is honoured only when the property appears in this list.
+  ;; Set it rather than `add-to-invisibility-spec': that signals when the
+  ;; spec is the symbol `t', which is what a fresh `special-mode' buffer
+  ;; inherits, and the error would abort the rest of mode setup.
+  (setq-local buffer-invisibility-spec '((omp-sessions-fold . t))))
 
 (declare-function evil-set-initial-state "evil-core" (mode state))
 

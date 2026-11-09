@@ -100,7 +100,16 @@ The callback is called with the whole response object.")
                   :documentation "Alist of config id -> option plist from the agent.
 Each entry has :id, :category, :current and :options, where :options is
 the selectable values.")
-  (last-error nil))
+  (last-error nil)
+  (insert-position nil
+                   :documentation "Marker where the next chunk is appended.
+Markers move with the text, so an overlay or a narrowed region above the
+insertion point cannot make streaming chunks land in the wrong place.")
+  (open-block nil
+              :documentation "The transcript section currently receiving text.
+One of `reasoning', `answer' or nil.  Streamed chunks arrive in many
+small pieces, so the block has to be opened once and appended to, not
+created per chunk."))
 
 (defvar omp-sessions--sessions nil
   "All live sessions, newest last.")
@@ -309,9 +318,9 @@ CALLBACK is called with the session once the agent confirms."
        (when callback (funcall callback session))))))
 
 (defun omp-sessions--refresh-display (session)
-  "Redraw SESSION's mode line and its row in the sessions list.
+  "Redraw SESSION's transcript mode line.
 Cheaper than `omp-sessions--notify', which also runs the turn hook and
-would make a cost update look like a turn boundary."
+would make a cost tick or an option change look like a turn boundary."
   (when (buffer-live-p (omp-sessions-session-buffer session))
     (with-current-buffer (omp-sessions-session-buffer session)
       (force-mode-line-update))))
@@ -337,6 +346,17 @@ and the row can never settle."
        'font-lock-warning-face)
       (omp-sessions--notify session))))
 
+(defun omp-sessions--insert-position (session buffer)
+  "Return SESSION's insert marker in BUFFER, creating it if needed.
+A marker rather than `point-max' so that text inserted by anything else
+-- an overlay, a folded section, the user's own typing in a log -- cannot
+shift where streamed output lands."
+  (let ((marker (omp-sessions-session-insert-position session)))
+    (unless (and (markerp marker) (eq (marker-buffer marker) buffer))
+      (setq marker (set-marker (make-marker) (point-max) buffer))
+      (setf (omp-sessions-session-insert-position session) marker))
+    marker))
+
 (defun omp-sessions--insert-transcript (session text &optional face)
   "Append TEXT to SESSION's transcript buffer, in FACE when given.
 Keeps point at the end when it was already there, so streaming output
@@ -345,11 +365,77 @@ does not fight a reader who scrolled up."
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
         (let ((inhibit-read-only t)
-              (at-end (= (point) (point-max))))
+              (at-end (= (point) (point-max)))
+              (marker (omp-sessions--insert-position session buffer)))
           (save-excursion
-            (goto-char (point-max))
-            (insert (if face (propertize text 'face face) text)))
+            (goto-char marker)
+            (insert (if face (propertize text 'face face) text))
+            (set-marker marker (point)))
           (when at-end (goto-char (point-max))))))))
+
+(defvar omp-sessions--sections nil
+  "Registered transcript sections, newest first.
+Each entry is a plist of :buffer, :start and :end; :end is a marker so a
+section grows as text streams into it, and starting a new section closes
+the previous one.")
+
+(defun omp-sessions--register-section (buffer start)
+  "Record a section in BUFFER beginning at START, ending at buffer end.
+The end is a marker, so the section grows with the text streamed into it;
+starting a new section closes the previous one by pinning its end."
+  (let ((previous (cl-find-if (lambda (section)
+                                (eq (plist-get section :buffer) buffer))
+                              omp-sessions--sections)))
+    (when previous
+      (setf (plist-get previous :end) (copy-marker start)))
+    (push (list :buffer buffer
+                :start start
+                :end (copy-marker (point-max) t))
+          omp-sessions--sections)))
+
+(defun omp-sessions--open-block (session kind heading)
+  "Start a new collapsible KIND section in SESSION's transcript.
+KIND is a symbol stored in the section's text properties; HEADING is the
+one-line summary shown when the section is folded."
+  (let ((buffer (omp-sessions-session-buffer session)))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (let ((inhibit-read-only t)
+              (at-end (= (point) (point-max)))
+              (marker (omp-sessions--insert-position session buffer)))
+          (save-excursion
+            (goto-char marker)
+            (insert "\n")
+            (let ((start (point)))
+              (insert (propertize (format "%s\n" heading)
+                                  'face (omp-sessions--block-face kind)
+                                  'omp-sessions-heading kind))
+              (put-text-property start (point) 'omp-sessions-section-start t)
+              (omp-sessions--register-section buffer start))
+            (set-marker marker (point)))
+          (when at-end (goto-char (point-max)))
+          (setf (omp-sessions-session-open-block session) kind))))))
+
+(defun omp-sessions--block-face (kind)
+  "Face for a transcript section of KIND."
+  (pcase kind
+    ('reasoning 'font-lock-doc-face)
+    ('answer 'default)
+    ('tool 'font-lock-warning-face)
+    ('prompt 'font-lock-comment-face)
+    (_ 'default)))
+
+(defun omp-sessions--append-block-text (session text kind)
+  "Append TEXT to SESSION's open block of KIND, opening one if needed.
+Consecutive chunks of the same kind extend one section, so folding covers
+the whole reasoning or answer rather than a fragment of it."
+  (unless (eq (omp-sessions-session-open-block session) kind)
+    (omp-sessions--open-block session kind
+                              (pcase kind
+                                ('reasoning "Reasoning")
+                                ('answer "Response")
+                                (_ (capitalize (symbol-name kind))))))
+  (omp-sessions--insert-transcript session text))
 
 (defun omp-sessions--apply-update (session update)
   "Fold UPDATE into SESSION's stream state."
@@ -361,15 +447,20 @@ does not fight a reader who scrolled up."
         (when text
           (setf (omp-sessions-session-output session)
                 (concat (or (omp-sessions-session-output session) "") text))
-          (omp-sessions--insert-transcript session text))))
+          (omp-sessions--append-block-text session text 'answer))))
      ((equal kind "agent_thought_chunk")
       (let* ((content (alist-get 'content update))
              (text (alist-get 'text content)))
-        (when text (omp-sessions--insert-transcript session text 'shadow))))
+        (when text
+          (omp-sessions--append-block-text session text 'reasoning))))
      ((equal kind "tool_call")
       (let ((title (or (alist-get 'title update) "tool")))
-        (omp-sessions--insert-transcript session
-                                        (format "\n[tool] %s\n" title) 'font-lock-warning-face)))
+        ;; A tool call ends whatever was streaming: the answer resumes in a
+        ;; fresh section afterwards rather than continuing under a heading
+        ;; that no longer describes it.
+        (setf (omp-sessions-session-open-block session) nil)
+        (omp-sessions--open-block session 'tool (format "Tool: %s" title))
+        (omp-sessions--insert-transcript session "\n")))
      ((equal kind "usage_update")
       ;; Cost grows during a turn, so this has to refresh the mode line
       ;; rather than wait for the turn to end.
@@ -382,7 +473,8 @@ does not fight a reader who scrolled up."
       ;; The agent changed its own options (model, thinking, mode) rather
       ;; than being told to; the payload carries the full option set.
       (omp-sessions--store-config-options
-       session (alist-get 'configOptions update)))
+       session (alist-get 'configOptions update))
+      (omp-sessions--refresh-display session))
      ((equal kind "session_info_update")
       (let ((updated (alist-get 'updatedAt update)))
         (setf (omp-sessions-session-title session)
@@ -507,8 +599,9 @@ CALLBACK is called with the session when the turn ends."
   ;; Record the question here rather than in the command that sent it, so
   ;; every entry point -- the transcript, the list, and the project command
   ;; -- leaves the prompt visible above its answer.
+  (setf (omp-sessions-session-open-block session) nil)
   (omp-sessions--insert-transcript session
-                                   (format "\n> %s\n\n" text)
+                                   (format "\n> %s\n" text)
                                    'font-lock-comment-face)
   (omp-sessions--notify session)
   (omp-sessions--request
