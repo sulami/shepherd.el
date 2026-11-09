@@ -96,6 +96,10 @@ The callback is called with the whole response object.")
   (output "" :documentation "Partial assistant text of the current turn.")
   (cost nil)
   (tokens nil)
+  (config-options nil
+                  :documentation "Alist of config id -> option plist from the agent.
+Each entry has :id, :category, :current and :options, where :options is
+the selectable values.")
   (last-error nil))
 
 (defvar omp-sessions--sessions nil
@@ -246,6 +250,57 @@ to prevent.  Any failure therefore degrades to `cancel'."
   "Return a short label for SESSION, for prompts and messages."
   (file-name-nondirectory
    (directory-file-name (omp-sessions-session-cwd session))))
+
+(defun omp-sessions--store-config-options (session options)
+  "Record the agent's config OPTIONS on SESSION.
+OPTIONS is the `configOptions' array from `session/new' or
+`session/set_config_option'.  Each entry is flattened to :id, :category,
+:current and :options, the last being (VALUE . NAME) pairs."
+  (setf (omp-sessions-session-config-options session)
+        (mapcar (lambda (option)
+                  (list :id (alist-get 'id option)
+                        :category (alist-get 'category option)
+                        :current (alist-get 'currentValue option)
+                        :options (mapcar (lambda (choice)
+                                           (cons (alist-get 'value choice)
+                                                 (alist-get 'name choice)))
+                                         (alist-get 'options option))))
+                options)))
+
+(defun omp-sessions-config-option (session id)
+  "Return SESSION's config option whose id is ID, or nil."
+  (cl-find-if (lambda (option) (equal (plist-get option :id) id))
+              (omp-sessions-session-config-options session)))
+
+(defun omp-sessions-current-model (session)
+  "Return SESSION's current model value, or nil when unknown."
+  (plist-get (omp-sessions-config-option session "model") :current))
+
+(defun omp-sessions-model-label (session)
+  "Return a short display name for SESSION's current model.
+Strips the provider prefix so the mode line stays readable."
+  (when-let* ((model (omp-sessions-current-model session)))
+    (let ((slash (cl-position ?/ model :from-end t)))
+      (if slash (substring model (1+ slash)) model))))
+
+(defun omp-sessions-set-config-option (session id value &optional callback)
+  "Set SESSION's config option ID to VALUE.
+CALLBACK is called with the session once the agent confirms."
+  (unless (eq (omp-sessions-session-status session) 'idle)
+    (user-error "Cannot change options while the session is busy"))
+  (omp-sessions--request
+   session "session/set_config_option"
+   `((sessionId . ,(omp-sessions-session-id session))
+     (configId . ,id)
+     (value . ,value))
+   (lambda (reply)
+     (if-let* ((error (alist-get 'error reply)))
+         (message "omp-sessions: could not set %s: %s"
+                  id (alist-get 'message error))
+       (omp-sessions--store-config-options
+        session (alist-get 'configOptions (alist-get 'result reply))))
+     (omp-sessions--notify session)
+     (when callback (funcall callback session)))))
 
 (defun omp-sessions--process-sentinel (session process event)
   "Mark SESSION as dead when PROCESS reports EVENT.
@@ -404,6 +459,8 @@ CALLBACK is called with the session once it is ready to take a prompt."
        (setf (omp-sessions-session-id session)
              (alist-get 'sessionId (alist-get 'result reply))
              (omp-sessions-session-status session) 'idle)
+       (omp-sessions--store-config-options
+        session (alist-get 'configOptions (alist-get 'result reply)))
        (omp-sessions--notify session)
        (when callback (funcall callback session)))))))
 

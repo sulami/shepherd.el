@@ -68,6 +68,7 @@
   "RET" #'omp-sessions-send
   "i"   #'omp-sessions-send
   "C-c C-c" #'omp-sessions-send
+  "m"   #'omp-sessions-switch-model
   "g"   #'omp-sessions-refresh-list
   "q"   #'quit-window)
 
@@ -206,6 +207,9 @@ whether the session is idle or mid-turn."
                                  (directory-file-name
                                   (omp-sessions-session-cwd session)))
                                 'face 'default)
+                    (if-let* ((model (omp-sessions-model-label session)))
+                        (propertize (format "  %s" model) 'face 'font-lock-constant-face)
+                      "")
                     (if-let* ((cost (omp-sessions-session-cost session)))
                         (propertize (format "  $%.4f" cost) 'face 'shadow)
                       "")
@@ -253,7 +257,9 @@ whether the session is idle or mid-turn."
 ;;; Mode line
 
 (defun omp-sessions--mode-line-status (session)
-  "Return a mode line fragment for SESSION."
+  "Return a mode line fragment for SESSION.
+Turn state first, then the model, so a busy session is obvious at a
+glance while the model stays visible for switching."
   (when session
     (list " ["
           (propertize (omp-sessions--state session)
@@ -261,7 +267,59 @@ whether the session is idle or mid-turn."
                                 'omp-sessions-busy
                               (omp-sessions--status-face
                                (omp-sessions-session-status session))))
-          "]")))
+          "]"
+          (when-let* ((model (omp-sessions-model-label session)))
+            (concat " " (propertize model 'face 'font-lock-constant-face))))))
+
+;;; Model and options
+
+(defun omp-sessions--read-option (session id prompt)
+  "Ask for one of SESSION's values for config option ID, using PROMPT.
+Returns the value string, completing over both the value and its label."
+  (let* ((option (or (omp-sessions-config-option session id)
+                     (user-error "Session has no %s option" id)))
+         (choices (plist-get option :options))
+         (names (mapcar (lambda (choice)
+                          (if (cdr choice)
+                              (format "%s  %s" (car choice) (cdr choice))
+                            (car choice)))
+                        choices))
+         (answer (completing-read
+                  prompt
+                  (lambda (string predicate action)
+                    (if (eq action 'metadata)
+                        '(metadata (category . omp-sessions-option))
+                      (complete-with-action action names string predicate)))
+                  nil t)))
+    ;; The candidate is "VALUE  LABEL", so take the value back off it.
+    (car (split-string answer "  " t))))
+
+;;;###autoload
+(defun omp-sessions-switch-model (model)
+  "Switch the current session's model to MODEL."
+  (interactive
+   (list (let ((session (or omp-sessions--session
+                           (user-error "Not an omp session buffer"))))
+           (omp-sessions--read-option session "model" "Model: "))))
+  (let ((session (or omp-sessions--session
+                     (user-error "Not an omp session buffer"))))
+    (omp-sessions-set-config-option
+     session "model" model
+     (lambda (s)
+       (message "omp (%s) now using %s"
+                (omp-sessions--short-name s)
+                (or (omp-sessions-model-label s) "another model"))))))
+
+;;;###autoload
+(defun omp-sessions-switch-thinking (level)
+  "Switch the current session's thinking level to LEVEL."
+  (interactive
+   (list (let ((session (or omp-sessions--session
+                           (user-error "Not an omp session buffer"))))
+           (omp-sessions--read-option session "thinking" "Thinking: "))))
+  (omp-sessions-set-config-option
+   (or omp-sessions--session (user-error "Not an omp session buffer"))
+   "thinking" level))
 
 (defun omp-sessions--after-turn (session)
   "Refresh the sessions list after SESSION changes state."
