@@ -22,9 +22,14 @@ inferred from files on disk.
   sends a prompt.
 - `M-x omp-sessions-send-to-project` starts a session and sends a prompt in
   one step.
+- `M-x omp-sessions-switch-model` changes the model for the current session,
+  completing over the agent's own list.
+- `M-x omp-sessions-switch-thinking` does the same for the thinking level.
 
 In the sessions list: `RET` opens a transcript, `k` stops a session, `g`
-refreshes.  In a transcript: `RET`/`i` sends a prompt, `q` buries it.
+refreshes.  In a transcript: `RET`/`i` sends a prompt, `m` switches the
+model, `q` buries it.  The mode line shows the turn state and the current
+model.
 
 ## Approvals
 
