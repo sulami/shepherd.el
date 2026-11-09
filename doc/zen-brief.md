@@ -211,7 +211,7 @@ The central mapping. Emacs already owns most of these widgets.
 |---|---|---|
 | Custom text input with queue | `minibuffer` via `read-string`, or a dedicated `comint`-style buffer for queued steering | Minibuffer is the standard prompt; queued steering needs a visible, editable buffer. |
 | Slash-command popup | `completing-read` with a metadata category, gated on empty input | Completion UI is free; the gate stays a one-line check. |
-| Workspace/directory picker | **Nothing to build.** `projectile-known-projects` already holds the user's directories (37 on this machine); `completing-read` over it, or `projectile-switch-project`. | The port inherits the user's existing project list rather than maintaining a parallel one. |
+| Workspace picker | **Nothing to build.** Project context comes from `projectile-project-root` when projectile is loaded, else `project-current`, else the buffer's directory. No picker command: `M-x omp-sessions-new` opens in whichever project the buffer is in. | Call `projectile-project-root` directly — `projectile-global-mode` is not enabled in this config, so `project-find-functions` has no projectile finder and `project-current` would ignore `.projectile`-marked non-VCS trees. |
 | Sidebar list of chats | `tabulated-list-mode` buffer (or `vtable`) | Sortable, keybound, refreshable; reuses `revert-buffer`. |
 | Day headings and grouping | `tabulated-list` with separator rows, or `magit-section` sections | `magit-section` gives collapsible grouped sections for free. |
 | Turn timer | Mode-line `:eval` fragment | Already implemented; 1 Hz refresh only while busy. |

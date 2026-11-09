@@ -15,10 +15,9 @@ inferred from files on disk.
 ```
 
 - `M-x omp-sessions-new` — start a session in the current project root (or
-  `M-x omp-sessions-new` with a directory) and open its transcript.
-- `M-x omp-sessions-new-project` — pick one of projectile's known projects.
-  Projectile is used for project roots when it is loaded, since that is where
-  your real project list already lives.
+  `M-x omp-sessions-new` with a directory) and open its transcript.  The root
+  comes from `projectile-project-root` when projectile is loaded, then
+  `project-current`, then the directory itself.
 - `M-x omp-sessions-list` — a buffer of every session, busy ones first, with
   turn state and accumulated cost.
 - `M-x omp-sessions-send` in a transcript buffer, or `s` in the list buffer,
