@@ -1112,32 +1112,54 @@ Falls back to the directory's name before the first prompt has been sent."
 Building it walks every project directory once; doing that per session id
 made listing 50 sessions take most of a second.")
 
+(defvar shepherd--session-file-stamp 0
+  "Float time `shepherd--session-file-cache' was built.")
+
+(defcustom shepherd-session-index-seconds 30
+  "How long the session id -> file index stays usable.
+The store gains a file whenever a session starts, including one this Emacs
+did not start, so an index that never expires silently loses every session
+created after it was built: no stored title, no first-prompt fallback, and
+a switcher row showing nothing but an id."
+  :type 'number)
+
 (defun shepherd--session-file-index (&optional refresh)
   "Return an alist of session id to transcript file under the store.
 The id is the file name's tail after the last underscore, which is what omp
 writes; nothing else identifies the session.
-REFRESH rebuilds the cache instead of reading it."
-  (or (and (not refresh) shepherd--session-file-cache)
-      (setq shepherd--session-file-cache
-            (let ((root (file-name-as-directory (expand-file-name
-                                                 shepherd-sessions-root)))
-                  index)
-              (dolist (project (ignore-errors (directory-files root t "\\`[^.]" t)))
-                (when (file-directory-p project)
-                  (dolist (file (ignore-errors (directory-files project t "\\.jsonl\\'" t)))
-                    (let* ((base (file-name-nondirectory file))
-                           (underscore (cl-position ?_ base :from-end t)))
-                      (when underscore
-                        (let ((id (substring base (1+ underscore) -6)))
-                          (unless (assoc id index)
-                            (push (cons id file) index))))))))
-              index))))
+REFRESH rebuilds the index instead of reading it, and a stale index is
+rebuilt too: the store gains a file whenever any session starts."
+  (if (and (not refresh)
+           shepherd--session-file-cache
+           (< (- (float-time) shepherd--session-file-stamp)
+              shepherd-session-index-seconds))
+      shepherd--session-file-cache
+    (setq shepherd--session-file-cache
+          (let ((root (file-name-as-directory (expand-file-name
+                                               shepherd-sessions-root)))
+                index)
+            (dolist (project (ignore-errors (directory-files root t "\\`[^.]" t)))
+              (when (file-directory-p project)
+                (dolist (file (ignore-errors (directory-files project t "\\.jsonl\\'" t)))
+                  (let* ((base (file-name-nondirectory file))
+                         (underscore (cl-position ?_ base :from-end t)))
+                    (when underscore
+                      (let ((id (substring base (1+ underscore) -6)))
+                        (unless (assoc id index)
+                          (push (cons id file) index))))))))
+            index)
+          shepherd--session-file-stamp (float-time))
+    shepherd--session-file-cache))
 
 (defun shepherd--session-file (session-id)
-  "Return the transcript file omp stores for SESSION-ID, or nil."
+  "Return the transcript file omp stores for SESSION-ID, or nil.
+A miss rebuilds the index once before giving up: the id can belong to a
+session that started after the index was built, and reporting no file for
+it would cost that session its name for the rest of the Emacs session."
   (when (and session-id (stringp session-id) (not (string-empty-p session-id))
              (not (string-match-p "[/\\]" session-id)))
-    (cdr (assoc session-id (shepherd--session-file-index)))))
+    (or (cdr (assoc session-id (shepherd--session-file-index)))
+        (cdr (assoc session-id (shepherd--session-file-index t))))))
 
 (defun shepherd--read-session-head (file &optional from end)
   "Return FILE's text between FROM and END, defaulting to its first block."

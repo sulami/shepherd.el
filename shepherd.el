@@ -129,10 +129,31 @@ which is what keeps a long turn readable."
   (evil-set-initial-state 'shepherd-mode 'emacs))
 
 (defun shepherd--transcript-buffer-name (session)
-  "Return the buffer name for SESSION's transcript.
-Named after the session's title so a switch offers something readable, and
-unique because two sessions can share a title."
-  (format "*shepherd: %s*" (shepherd-session-label session)))
+  "Return the base buffer name for SESSION's transcript.
+The title is what makes a buffer list usable: a column of directories says
+nothing about which chat is which, and the title is the only thing that
+does.  It changes as the session is named, so this is re-applied by
+`shepherd-transcript-sync-name' rather than set once at creation."
+  (let ((title (shepherd-session-title session))
+        (dir (file-name-nondirectory
+              (directory-file-name (shepherd-session-cwd session)))))
+    (format "*shepherd: %s*"
+            (truncate-string-to-width
+             (if title title (concat dir " (new)"))
+             48 nil nil "…"))))
+
+(defun shepherd-transcript-sync-name (session)
+  "Rename SESSION's transcript buffer to match its current title.
+Called from `shepherd-turn-hook', so a session is named by the time its
+first turn ends, and on rename.  The name is only changed when it differs,
+and `rename-buffer' uniquifies, so two sessions with the same title stay
+distinguishable rather than colliding."
+  (when-let* ((buffer (shepherd-session-buffer session)))
+    (when (and (buffer-live-p buffer)
+               (not (string= (buffer-name buffer)
+                             (shepherd--transcript-buffer-name session))))
+      (with-current-buffer buffer
+        (rename-buffer (shepherd--transcript-buffer-name session) t)))))
 
 (defun shepherd-transcript-open (session)
   "Show SESSION's transcript, rendering it if the buffer is new.
@@ -147,6 +168,7 @@ derived from the blocks."
         (shepherd-mode)
         (setq-local shepherd--session session))
       (setf (shepherd-session-buffer session) buffer))
+    (shepherd-transcript-sync-name session)
     (pop-to-buffer buffer)
     (shepherd-transcript-render session)
     buffer))
@@ -859,7 +881,12 @@ With several files touched, prompts for which one."
 ;;;; Turn hooks
 
 (defun shepherd--after-turn (session)
-  "Refresh the sessions list after SESSION changes state."
+  "Refresh the sessions list and SESSION's buffer name after a state change.
+The rename belongs here because this is the only place that runs on every
+state change: the title arrives from the first prompt, from the agent's
+store on attach, or from `shepherd-rename-session', and the buffer name has
+to follow all three."
+  (shepherd-transcript-sync-name session)
   (when-let* ((buffer (shepherd-list-buffer)))
     (when (buffer-live-p buffer)
       (with-current-buffer buffer

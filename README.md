@@ -107,6 +107,15 @@ timestamps.  Names are resolved in three steps, in order:
 3. the first thing you asked in that session.
 
 Only the head of the file is read; these files run to tens of megabytes.
+The id-to-file index behind this expires after 30 seconds and rebuilds on a
+miss, so a session started after Emacs last looked — by another client, or
+by omp directly — still gets its name.
+
+The transcript buffer is named after the same title, `*shepherd: <title>*`,
+and follows it: a new session says `(new)` until its first prompt names it,
+a stored one shows the name it had on disk, and a rename updates the buffer.
+A column of directories in the buffer list says nothing about which chat is
+which; the title is the only thing that does.
 
 ## Approvals
 
