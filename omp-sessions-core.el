@@ -49,6 +49,27 @@ When nil, search `exec-path' and then the mise install location."
 Useful for `--profile' or `--model'."
   :type '(repeat string))
 
+(defcustom omp-sessions-approval-mode 'always-ask
+  "Approval mode passed to omp as `--approval-mode'.
+One of `always-ask', `always-ask-cached', `write' or `yolo'.
+
+The default asks, and unanswered requests are surfaced in the buffer for
+you to approve or reject.  `yolo' approves everything and is what a
+non-interactive client must use to get any work done at all."
+  :type '(choice (const :tag "Ask every time" always-ask)
+                 (const :tag "Ask once, then cache" always-ask-cached)
+                 (const :tag "Auto-approve writes" write)
+                 (const :tag "Auto-approve everything" yolo)))
+
+(defcustom omp-sessions-permission-action 'ask
+  "How to answer agent permission requests.
+`ask' shows a prompt in the session buffer and waits for a decision;
+`cancel' rejects immediately (the request still gets a reply, so the turn
+does not hang); `approve' allows once without asking."
+  :type '(choice (const :tag "Ask me" ask)
+                 (const :tag "Always cancel" cancel)
+                 (const :tag "Always allow once" approve)))
+
 (defcustom omp-sessions-turn-hook nil
   "Hook run whenever a session starts or finishes a turn.
 Each function receives the session struct and is called with the
@@ -157,19 +178,57 @@ omp writes one JSON object per line, so partial lines are buffered."
      (t nil))))
 
 (defun omp-sessions--answer-permission (session message)
-  "Cancel the permission request MESSAGE for SESSION.
+  "Answer the permission request MESSAGE for SESSION.
 The request id is top-level, beside `method' -- not inside `params',
 where a notification's payload would put it.  Getting this wrong means
 no reply is ever sent and the turn waits forever, so it is read from
 MESSAGE here.
 
-A prototype must not approve edits on the user's behalf."
-  (let ((id (alist-get 'id message)))
+The reply shape follows ACP: `selected' with the chosen `optionId', or
+`cancelled'.  Rejecting must still send a reply, otherwise the turn
+blocks."
+  (let ((id (alist-get 'id message))
+        (params (alist-get 'params message)))
     (when (numberp id)
-      (omp-sessions--send-raw
-       session `((jsonrpc . "2.0")
-                 (id . ,id)
-                 (result . ((outcome . ((outcome . "cancelled"))))))))))
+      (let* ((options (alist-get 'options params))
+             (tool (alist-get 'title (alist-get 'toolCall params)))
+             (allow (alist-get 'optionId
+                               (cl-find-if (lambda (o)
+                                             (string-prefix-p "allow"
+                                                              (or (alist-get 'kind o) "")))
+                                           options)))
+             (choice (pcase omp-sessions-permission-action
+                       ('approve 'allow)
+                       ('cancel 'cancel)
+                       (_ (omp-sessions--ask-permission session tool options))))
+             (outcome (if (and (eq choice 'allow) allow)
+                          `((outcome . "selected") (optionId . ,allow))
+                        `((outcome . "cancelled")))))
+        (omp-sessions--send-raw
+         session `((jsonrpc . "2.0")
+                   (id . ,id)
+                   (result . ((outcome . ,outcome)))))))))
+
+(defun omp-sessions--ask-permission (session tool options)
+  "Ask the user about TOOL for SESSION, given OPTIONS.
+Returns `allow' or `cancel'.  Runs inside the process filter, so it must
+use a plain blocking prompt rather than the minibuffer machinery a
+command would."
+  (let* ((label (or tool "a tool"))
+         (allow (cl-find-if (lambda (o)
+                              (string-prefix-p "allow" (or (alist-get 'kind o) "")))
+                            options)))
+    (if (and allow
+             (y-or-n-p (format "omp (%s) wants to: %s — allow? "
+                               (omp-sessions--short-name session)
+                               label)))
+        'allow
+      'cancel)))
+
+(defun omp-sessions--short-name (session)
+  "Return a short label for SESSION, for prompts and messages."
+  (file-name-nondirectory
+   (directory-file-name (omp-sessions-session-cwd session))))
 
 (defun omp-sessions--process-sentinel (session process event)
   "Mark SESSION as dead when PROCESS reports EVENT.
@@ -270,9 +329,13 @@ CALLBACK is called with the session once it is ready to take a prompt."
          (process (make-process
                    :name name
                    :buffer (generate-new-buffer (format " *%s*" name))
-                   :command (append (list (omp-sessions-executable))
-                                    omp-sessions-extra-arguments
-                                    (list "acp"))
+                   ;; Every flag goes after `acp': that subcommand owns them,
+                   ;; and `--approval-mode' before `acp' is parsed as a global
+                   ;; flag with different semantics.
+                   :command (append (list (omp-sessions-executable) "acp"
+                                          "--approval-mode"
+                                          (symbol-name omp-sessions-approval-mode))
+                                    omp-sessions-extra-arguments)
                    :coding 'utf-8-unix
                    :noquery t
                    :connection-type 'pipe

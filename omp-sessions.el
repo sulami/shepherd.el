@@ -66,14 +66,39 @@
     ('error 'omp-sessions-error)
     (_ 'shadow)))
 
+(defvar-keymap omp-sessions-mode-map
+  :doc "Keymap for `omp-sessions-mode'."
+  "RET" #'omp-sessions-send
+  "i"   #'omp-sessions-send
+  "C-c C-c" #'omp-sessions-send
+  "g"   #'omp-sessions-refresh-list
+  "q"   #'quit-window)
+
+(define-derived-mode omp-sessions-mode special-mode "omp"
+  "Major mode for an omp session transcript.
+
+The transcript is read-only; type a prompt with \\[omp-sessions-send].
+Output streams in while the agent works, and the mode line shows
+whether the session is idle or mid-turn."
+  (setq-local omp-sessions--session nil)
+  (setq-local truncate-lines nil)
+  (setq-local mode-line-process
+              '(:eval (omp-sessions--mode-line-status omp-sessions--session))))
+
+(defun omp-sessions-refresh-list ()
+  "Refresh the sessions list buffer, if it exists."
+  (interactive)
+  (when-let* ((buffer (get-buffer "*omp sessions*")))
+    (with-current-buffer buffer
+      (when (derived-mode-p 'omp-sessions-list-mode)
+        (omp-sessions-list--refresh)))))
+
 (defun omp-sessions--open-transcript (session)
   "Display SESSION's transcript buffer."
   (let ((buffer (omp-sessions-session-buffer session)))
     (with-current-buffer buffer
-      (fundamental-mode)
+      (omp-sessions-mode)
       (setq-local omp-sessions--session session)
-      (setq-local mode-line-process
-                  '(:eval (omp-sessions--mode-line-status omp-sessions--session)))
       (when omp-sessions-transcript-fringe
         (setq buffer-read-only t)))
     (pop-to-buffer buffer)))

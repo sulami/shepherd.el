@@ -24,14 +24,33 @@ inferred from files on disk.
   one step.
 
 In the sessions list: `RET` opens a transcript, `k` stops a session, `g`
-refreshes.
+refreshes.  In a transcript: `RET`/`i` sends a prompt, `q` buries it.
+
+## Approvals
+
+omp asks before running commands or writing files, and a client that
+ignores the request hangs the turn.  `omp-sessions-permission-action`
+controls the answer:
+
+- `ask` (default) — a `y-or-n-p` prompt names the tool and the project
+- `approve` — allow once, no prompt
+- `cancel` — reject immediately
+
+`omp-sessions-approval-mode` is passed to omp as `--approval-mode` and
+decides how often the agent asks at all: `always-ask` (default),
+`always-ask-cached`, `write` or `yolo`.
 
 ## Configuration
 
 ```elisp
 (setq omp-sessions-executable "/opt/homebrew/bin/omp")   ; default: search exec-path, then mise
-(setq omp-sessions-extra-arguments '("--profile" "work")) ; passed before `acp'
+(setq omp-sessions-approval-mode 'write)                  ; ask less
+(setq omp-sessions-permission-action 'approve)            ; answer yes automatically
+(setq omp-sessions-extra-arguments '("--model" "@tiny"))  ; appended after `acp'
 ```
+
+Extra arguments go **after** `acp`, which is where the subcommand parses
+its own flags.
 
 `omp-sessions-turn-hook` runs on every turn boundary with the session and its
 buffer current, which is where extra UI belongs.
