@@ -53,6 +53,30 @@
   '((t :inherit error))
   "Face for a session that failed.")
 
+;; These deliberately do not inherit font-lock faces.  Themes disagree
+;; wildly about them -- leuven paints font-lock-doc-face green, which made
+;; reasoning look like a string literal -- so the transcript defines its own
+;; so reasoning stays a quiet grey and prompts stay unmistakable under any
+;; theme.
+
+(defface omp-sessions-reasoning
+  '((((class color) (background light)) :foreground "gray45")
+    (((class color) (background dark)) :foreground "gray60")
+    (t :inherit shadow))
+  "Face for the agent's reasoning, kept out of the foreground colour.")
+
+(defface omp-sessions-prompt
+  '((((class color) (background light))
+     :foreground "gray20" :background "gray93" :weight bold)
+    (((class color) (background dark))
+     :foreground "gray95" :background "gray20" :weight bold)
+    (t :inherit bold))
+  "Face for a prompt the user sent, which should stand out from output.")
+
+(defface omp-sessions-tool
+  '((t :inherit font-lock-warning-face))
+  "Face for a tool call heading.")
+
 ;;; Transcript buffers
 
 (defun omp-sessions--status-face (status)

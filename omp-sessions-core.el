@@ -440,13 +440,22 @@ one-line summary shown when the section is folded."
           (when at-end (goto-char (point-max)))
           (setf (omp-sessions-session-open-block session) kind))))))
 
+(defun omp-sessions--truncate-text (text limit)
+  "Return TEXT shortened to LIMIT characters, noting how much was cut.
+Tool output is unbounded on the wire, so the transcript keeps a readable
+prefix rather than letting one result swamp the buffer."
+  (if (<= (length text) limit)
+      text
+    (concat (substring text 0 limit)
+            (format "\n… %d more characters" (- (length text) limit)))))
+
 (defun omp-sessions--block-face (kind)
   "Face for a transcript section of KIND."
   (pcase kind
-    ('reasoning 'font-lock-doc-face)
+    ('reasoning 'omp-sessions-reasoning)
     ('answer 'default)
-    ('tool 'font-lock-warning-face)
-    ('prompt 'font-lock-comment-face)
+    ('tool 'omp-sessions-tool)
+    ('prompt 'omp-sessions-prompt)
     (_ 'default)))
 
 (defun omp-sessions--start-prompt-block (session text)
@@ -456,19 +465,26 @@ reads the same either way."
   (setf (omp-sessions-session-open-block session) nil)
   (omp-sessions--insert-transcript session
                                    (format "\n> %s\n" text)
-                                   'font-lock-comment-face))
+                                   'omp-sessions-prompt))
 
 (defun omp-sessions--append-block-text (session text kind)
   "Append TEXT to SESSION's open block of KIND, opening one if needed.
 Consecutive chunks of the same kind extend one section, so folding covers
-the whole reasoning or answer rather than a fragment of it."
+the whole reasoning or answer rather than a fragment of it.
+
+The body carries the same face as the heading: giving only the heading a
+face leaves the reasoning at the default foreground, which is exactly the
+distinction the grey is meant to make."
   (unless (eq (omp-sessions-session-open-block session) kind)
     (omp-sessions--open-block session kind
                               (pcase kind
                                 ('reasoning "Reasoning")
                                 ('answer "Response")
                                 (_ (capitalize (symbol-name kind))))))
-  (omp-sessions--insert-transcript session text nil t))
+  (omp-sessions--insert-transcript session text
+                                   (unless (eq kind 'answer)
+                                     (omp-sessions--block-face kind))
+                                   t))
 
 (defun omp-sessions--apply-update (session update)
   "Fold UPDATE into SESSION's stream state."
@@ -502,14 +518,22 @@ the whole reasoning or answer rather than a fragment of it."
         (omp-sessions--open-block session 'tool (format "Tool: %s" title))
         (omp-sessions--insert-transcript session "\n")))
      ((equal kind "tool_call_update")
-      ;; Replay sends these for every tool call, and a live turn uses them
-      ;; for output; without this branch replayed calls show no result.
-      (let ((output (alist-get 'text
-                               (car (append (alist-get 'content
-                                                       (alist-get 'rawOutput update))
-                                            nil)))))
+      ;; Replay sends these for every tool call, carrying the display form in
+      ;; `content' -- a vector of blocks, `{type: content, content: {text}}'
+      ;; among them.  `rawOutput' also holds the result, but it is the whole
+      ;; raw blob and can run to megabytes, so it is not read here.
+      (let* ((blocks (append (alist-get 'content update) nil))
+             (lines (delq nil
+                          (mapcar (lambda (block)
+                                    (let ((inner (alist-get 'content block)))
+                                      (and (equal (alist-get 'type block) "content")
+                                           (equal (alist-get 'type inner) "text")
+                                           (alist-get 'text inner))))
+                                  blocks)))
+             (output (when lines (mapconcat #'identity lines "\n"))))
         (when (and output (not (string-empty-p (string-trim output))))
-          (omp-sessions--append-block-text session (string-trim output) 'tool))))
+          (omp-sessions--append-block-text
+           session (omp-sessions--truncate-text output 4000) 'tool))))
      ((equal kind "usage_update")
       ;; Cost grows during a turn, so this has to refresh the mode line
       ;; rather than wait for the turn to end.

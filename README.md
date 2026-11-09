@@ -43,6 +43,13 @@ The transcript groups streamed output into sections — reasoning, response,
 tool calls — so `TAB` can collapse a long chain of thought down to its
 heading while leaving the answer visible.
 
+Reasoning renders in a muted grey and prompts are bold on a tinted
+background, via the `omp-sessions-reasoning` and `omp-sessions-prompt`
+faces.  They deliberately do not inherit font-lock faces: themes disagree
+about those, and leuven paints `font-lock-doc-face` green.  Reasoning renders in a muted
+grey and your own prompts get a tinted, bold background, so a long
+transcript still reads as question, thinking, answer.
+
 The mode line shows turn state, agent mode, model, thinking level and the
 session's cost, and stays live while a turn runs.
 
