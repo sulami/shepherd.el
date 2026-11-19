@@ -1,27 +1,42 @@
 ;;; shepherd.el --- Run and observe omp sessions from Emacs  -*- lexical-binding: t; -*-
+;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;; Copyright (C) 2026 Robin Schroer
 
 ;; Author: Robin Schroer <git@sulami.xyz>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1"))
+;; Package-Requires: ((emacs "29.1") (magit-section "4.0.0") (markdown-mode "2.7"))
 ;; Keywords: tools, processes
-;; URL: https://codeberg.org/sulami/shepherd
+;; URL: https://github.com/sulami/shepherd.el
 
 ;; This file is not part of GNU Emacs.
 
+;; This program is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+;;
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+;;
+;; You should have received a copy of the GNU General Public License
+;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 ;;; Commentary:
 
-;; A small, project-aware client for omp (the agent harness), in the spirit
-;; of Zen: start sessions in project roots, talk to them from a buffer, and
-;; keep a single list of what is running and which session is mid-turn.
+;; A small, project-aware client for omp (the agent harness): start sessions
+;; in project roots, talk to them from a buffer, and keep a single list of
+;; what is running and which session is mid-turn.
 ;;
 ;; Emacs owns the child process, so turn state is exact rather than guessed.
 ;; Entry points:
 ;;
-;;   M-x shepherd-new        start a session in the project root
-;;   M-x shepherd-switch     move between sessions, live or stored
-;;   M-x shepherd-list       show every live session and its turn state
+;;   M-x shepherd-new             ask where to start a session
+;;   M-x shepherd-new-in-project  start in the current project without asking
+;;   M-x shepherd-switch          move between sessions, live or stored
+;;   M-x shepherd-list            show every live session and its turn state
 ;;
 ;; The transcript buffer uses `shepherd-mode' and is disposable: it renders
 ;; the blocks the session holds, so closing it loses nothing and reopening it
@@ -39,6 +54,8 @@
 (require 'project)
 (require 'cl-lib)
 (require 'subr-x)
+(require 'display-line-numbers)
+(require 'magit-section)
 
 (defgroup shepherd nil
   "Run and observe omp sessions from Emacs."
@@ -67,6 +84,13 @@
 will interrupt."
   :group 'shepherd)
 
+(defface shepherd-unread
+  '((t :inherit bold :foreground "goldenrod"))
+  "Face for a session whose turn ended while it was not on screen.
+Deliberately louder than the idle face: the row exists to be noticed, and a
+colour close to the ones already in the list would be invisible in practice."
+  :group 'shepherd)
+
 (defun shepherd--status-face (status)
   "Face for STATUS."
   (pcase status
@@ -77,18 +101,134 @@ will interrupt."
 
 ;;;; Transcript mode
 
+(defun shepherd--no-line-numbers-h ()
+  "Turn line numbers back off when enabled in a shepherd UI buffer."
+  (when display-line-numbers-mode
+    (display-line-numbers-mode -1)))
+
+(defun shepherd--disable-line-numbers ()
+  "Keep line numbers disabled locally, including after global mode changes."
+  (setq-local display-line-numbers nil)
+  (add-hook 'display-line-numbers-mode-hook #'shepherd--no-line-numbers-h nil t)
+  (display-line-numbers-mode -1))
+
+(defun shepherd--filter-buffer-substring (beg end &optional delete)
+  "Return original property-free Markdown between BEG and END.
+View-only table padding and wrapping are omitted.  DELETE preserves Emacs's
+normal deletion and read-only protection."
+  (shepherd-table-copy beg end delete))
+
+(defvar-local shepherd--table-reflow-timer nil
+  "Deferred table reflow timer, or nil.")
+
+(defun shepherd--cancel-table-reflow ()
+  "Release the current buffer's pending table reflow."
+  (when (timerp shepherd--table-reflow-timer)
+    (cancel-timer shepherd--table-reflow-timer))
+  (setq shepherd--table-reflow-timer nil))
+
+(defun shepherd--schedule-table-reflow (&optional _window)
+  "Defer layout when the current transcript's visible width changes.
+Window hooks can run during redisplay; never replace buffer text there.
+A single timer coalesces successive changes and uses the final width."
+  (when (and (derived-mode-p 'shepherd-mode)
+             (get-buffer-window-list (current-buffer) nil t)
+             (not (equal shepherd--table-layout-width
+                         (shepherd-table-effective-width)))
+             (not (timerp shepherd--table-reflow-timer)))
+    (setq shepherd--table-reflow-timer
+          (run-with-timer 0.05 nil #'shepherd--reflow-tables (current-buffer)))))
+
+(defun shepherd--reflow-table-blocks (session blocks)
+  "Re-render SESSION's table BLOCKS without losing the reader's place.
+Point, mark and every window's point/start use source offsets within each
+replaced block.  Unaffected positions track edits with ordinary markers."
+  (let* ((point-anchor (shepherd--table-position-anchor (point) blocks))
+         (mark-anchor (when (mark t)
+                        (shepherd--table-position-anchor (mark t) blocks)))
+         (active mark-active)
+         (follow (= (point) (point-max)))
+         (windows
+          (mapcar
+           (lambda (window)
+             (list window
+                   (shepherd--table-position-anchor (window-point window) blocks)
+                   (shepherd--table-position-anchor (window-start window) blocks)
+                   (window-vscroll window t)
+                   (= (window-point window) (point-max))))
+           (get-buffer-window-list (current-buffer) nil t)))
+         (anchors (append (list point-anchor mark-anchor)
+                          (cl-mapcan (lambda (state) (list (nth 1 state) (nth 2 state)))
+                                     windows)))
+         (deactivate-mark nil))
+    (unwind-protect
+        (progn
+          ;; Reapply each block's fold without making a new first-fold
+          ;; decision or rebuilding the view.
+          (dolist (block blocks) (shepherd--render-block session block)))
+      (dolist (state windows)
+        (pcase-let ((`(,window ,window-point ,start ,vscroll ,at-end) state))
+          (when (and (window-live-p window)
+                     (eq (window-buffer window) (current-buffer)))
+            (set-window-point window (if at-end (point-max)
+                                       (shepherd--table-anchor-position window-point)))
+            (if at-end
+                (with-selected-window window (recenter -1))
+              (set-window-start window (shepherd--table-anchor-position start) t)
+              (set-window-vscroll window vscroll t)))))
+      ;; Selecting a following window can change buffer point; restore the
+      ;; buffer's own anchors after every window has been handled.
+      (goto-char (if follow (point-max)
+                   (shepherd--table-anchor-position point-anchor)))
+      (when mark-anchor
+        (set-marker (mark-marker) (shepherd--table-anchor-position mark-anchor)))
+      (setq mark-active active)
+      (dolist (anchor anchors)
+        (when (markerp anchor) (set-marker anchor nil))))))
+
+(defun shepherd--reflow-tables (buffer)
+  "Reflow settled table answers in live BUFFER after a width change.
+Do not parse prose, closed views, or an answer that may still be streaming.
+Future settles obtain the current width directly from the table renderer."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (setq shepherd--table-reflow-timer nil)
+      ;; Fontification can dispatch timers.  If another render is in
+      ;; progress, retain the old-width baseline and defer rather than
+      ;; dropping this resize or re-entering the block renderer.
+      (when shepherd--rendering (shepherd--schedule-table-reflow))
+      (when (and shepherd--session
+                 (get-buffer-window-list buffer nil t)
+                 (not shepherd--rendering))
+        (let ((width (shepherd-table-effective-width)))
+          (unless (equal width shepherd--table-layout-width)
+            (let ((blocks
+                   (cl-remove-if-not
+                    (lambda (block)
+                      (and (eq (shepherd-block-kind block) 'answer)
+                           (shepherd-block-settled block)
+                           (not (shepherd-block-open block))
+                           (when-let* ((region (shepherd--block-region block)))
+                             (text-property-not-all
+                              (car region) (cdr region) 'shepherd-table nil))))
+                    (shepherd-session-blocks shepherd--session))))
+              (when blocks
+                (let ((shepherd--rendering t))
+                  (shepherd--reflow-table-blocks shepherd--session blocks)))
+              (setq shepherd--table-layout-width width))))))))
+
 (defvar-keymap shepherd-mode-map
   :doc "Keymap for `shepherd-mode'.
 
-Every command lives under the `C-c' prefix, and nothing else is bound.
-That is deliberate: the transcript sits in evil's normal state so movement,
-operators and a `SPC' leader keep working, and a command on a bare letter
-would take that letter away from evil for as long as the buffer is focused.
-`RET' stays free for the same reason -- sending is `C-c C-c'.
-
-`TAB' is the one exception, because folding is what a transcript is for and
-`TAB' is not an evil normal-state key."
+Every command lives under the `C-c' prefix except folding.  That is
+deliberate: the transcript sits in evil's normal state so movement,
+operators and a `SPC' leader keep working.  `RET' follows text buttons
+through their own keymap (and Evil's native button support), so elsewhere
+it keeps its usual behaviour.  Sending is `C-c C-c'; `TAB' opens activity
+summaries or folds marked details."
   "C-c C-c" #'shepherd-send
+  "C-c C-k" #'shepherd-stop-turn
+  "C-c C-x" #'shepherd-delete-session
   "C-c m"   #'shepherd-switch-model
   "C-c t"   #'shepherd-switch-thinking
   "C-c M"   #'shepherd-switch-mode
@@ -98,12 +238,14 @@ would take that letter away from evil for as long as the buffer is focused.
   "C-c D"   #'shepherd-show-repo-diff
   "C-c o"   #'shepherd-visit-location
   "C-c s"   #'shepherd-steer-edit
-  "C-c p"   #'shepherd-insert-plan
+  "C-c P"   #'shepherd-insert-plan
   "C-c n"   #'shepherd-next-prompt
-  "C-c b"   #'shepherd-previous-prompt
+  "C-c p"   #'shepherd-previous-prompt
   "C-c l"   #'shepherd-list
+  "C-c A"   #'shepherd-show-activity
   "C-c g"   #'shepherd-refresh-list
   "C-c q"   #'quit-window
+  "C-c RET" #'shepherd-follow-link-at-point
   "TAB"     #'shepherd-toggle-fold
   "S-TAB"   #'shepherd-toggle-all-folds)
 
@@ -114,45 +256,101 @@ The transcript is read-only; type a prompt with \\[shepherd-send].  Output
 streams in while the agent works, and the mode line shows whether the
 session is idle or mid-turn.
 
-Blocks fold with \\[shepherd-toggle-fold]: reasoning starts folded to a
-one-line preview, and tool output that is more than a line arrives folded,
-which is what keeps a long turn readable."
+The conversation shows prompts, answers and a compact activity summary.
+\\[shepherd-show-activity] opens the selected turn's execution trace in a
+separate buffer.  Thinking, tools and turn-owned plans stay out of the
+conversation; a plan received before any prompt appears here instead."
+  (shepherd--disable-line-numbers)
   (setq-local truncate-lines nil)
+  (setq-local filter-buffer-substring-function #'shepherd--filter-buffer-substring)
   (setq-local mode-line-process
               '(:eval (shepherd--mode-line-status shepherd--session)))
   ;; `invisible' is honoured only when the property appears in this list.
   ;; Set it rather than `add-to-invisibility-spec': that signals when the
   ;; spec is the symbol `t', which is what a fresh `special-mode' buffer
   ;; inherits, and the error would abort the rest of mode setup.
-  (setq-local buffer-invisibility-spec '((shepherd-fold . t))))
+  (setq-local buffer-invisibility-spec '((shepherd-fold . t)))
+  ;; Capture the baseline before installing hooks.  A newly opened view is
+  ;; rendered at its actual width after `pop-to-buffer'.
+  (setq-local shepherd--table-layout-width (shepherd-table-effective-width))
+  (add-hook 'window-size-change-functions #'shepherd--schedule-table-reflow nil t)
+  (add-hook 'window-buffer-change-functions #'shepherd--schedule-table-reflow nil t)
+  ;; Also notice removing a narrower shared view without resizing this one.
+  (add-hook 'window-configuration-change-hook #'shepherd--schedule-table-reflow nil t)
+  (add-hook 'kill-buffer-hook #'shepherd--cancel-table-reflow nil t)
+  (add-hook 'change-major-mode-hook #'shepherd--cancel-table-reflow nil t)
+  ;; Opening a transcript clears its unread mark, but the mark can also be
+  ;; set while the buffer is already open in a background frame, or while
+  ;; the roster has focus.  These hooks cover the ways a buffer becomes the
+  ;; thing being read.
+  ;;
+  ;; The first two are hooks: buffer-local entries are supported, and Emacs
+  ;; runs them with the buffer current, so they can read `shepherd--session'.
+  (add-hook 'window-buffer-change-functions #'shepherd--note-view nil t)
+  (add-hook 'window-selection-change-functions #'shepherd--note-view nil t))
+
+(defvar-keymap shepherd-activity-mode-map
+  :parent shepherd-mode-map
+  "C-c b" #'shepherd-show-conversation
+  "q" #'quit-window)
+
+(define-derived-mode shepherd-activity-mode shepherd-mode "shepherd-activity"
+  "Read-only execution trace for one selected conversation turn.
+Thinking, tools and plans appear chronologically.  This view stays on its
+selected turn while other turns run.  \\[shepherd-show-conversation] returns
+to the conversation; \\[quit-window] closes the window without stopping omp."
+  (setq-local shepherd--view-kind 'activity)
+  (setq-local header-line-format
+              " Activity · C-c b: conversation · q: close"))
+
+;; `after-focus-change-function' is a variable holding *one function*, not a
+;; hook: `add-hook' stores a list there, and the focus callback then calls
+;; that list as a function and signals `invalid-function'.  It is also
+;; frame-level, so a buffer-local entry would never be consulted and the
+;; callback must rescan every transcript rather than assume which buffer is
+;; current.  Registered once, globally, for the whole session.
+(add-function :after after-focus-change-function #'shepherd--note-focus)
 
 (declare-function evil-set-initial-state "evil-core" (mode state))
-(declare-function evil-make-intercept-map "evil-core" (keymap &optional state))
+(declare-function evil-make-intercept-map "evil-core" (keymap &optional state aux))
+(declare-function evil-get-auxiliary-keymap "evil-core"
+                  (map state &optional create ignore-parent))
 
 (with-eval-after-load 'evil
-  ;; Normal state, not Emacs state.  Emacs state -- what this used to force
-  ;; -- has no evil maps at all, so a `SPC' leader
-  ;; (`general-create-definer :states '(normal visual)') was dead in every
-  ;; transcript and movement did not work.
-  ;;
-  ;; Normal state alone is not enough: evil's state map outranks the local
-  ;; map, so `TAB' resolves to `evil-jump-forward' and never reaches this
-  ;; mode's fold command.  An intercept map gives priority only to the keys
-  ;; this map actually binds -- `C-c ...`, `TAB`, `S-TAB` -- and leaves
-  ;; everything else, including evil's `g' prefix, to evil.  Measured with
-  ;; and without: `gg', `gd', `ge', `?`, `h', `u' and `C-r' resolve
-  ;; identically, so the intercept map takes nothing away.  (The auxiliary
-  ;; keymap does not work for this: evil only activates auxiliary maps whose
-  ;; keymap maps to a known mode, which a major mode's map does not.)
   (evil-set-initial-state 'shepherd-mode 'normal)
-  (evil-make-intercept-map shepherd-mode-map 'normal))
+  (evil-set-initial-state 'shepherd-activity-mode 'normal)
+  ;; Intercept only Shepherd's C-c and folding keys, plus the activity
+  ;; view's own return/quit bindings.  Never promote special-mode's parent
+  ;; map over the user's SPC leader, search keys or Evil's motions.
+  (define-key shepherd-mode-map [intercept-state] nil)
+  (dolist (map (list shepherd-mode-map shepherd-activity-mode-map))
+    (let ((aux (evil-get-auxiliary-keymap map 'normal t t)))
+      ;; Unlike `map-keymap', this does not traverse the parent keymap.
+      (map-keymap-internal
+       (lambda (event binding)
+         (unless (memq event '(normal-state intercept-state override-state))
+           (define-key aux (vector event) binding)))
+       map))
+    (when (eq map shepherd-activity-mode-map)
+      ;; Share only the already filtered Shepherd auxiliary map.  Setting
+      ;; the parent after the overrides also inherits its C-c submap, so
+      ;; C-c b does not hide the shared Shepherd commands.
+      (set-keymap-parent
+       (evil-get-auxiliary-keymap map 'normal t t)
+       (evil-get-auxiliary-keymap shepherd-mode-map 'normal t t)))
+    (evil-make-intercept-map map 'normal t)))
 
 (defun shepherd--transcript-buffer-name (session)
   "Return the base buffer name for SESSION's transcript.
 The title is what makes a buffer list usable: a column of directories says
 nothing about which chat is which, and the title is the only thing that
 does.  It changes as the session is named, so this is re-applied by
-`shepherd-transcript-sync-name' rather than set once at creation."
+`shepherd-transcript-sync-name' rather than set once at creation.
+
+Until the agent has supplied a title the directory stands in, marked
+\"(new)\": showing the bare directory would look like an ordinary session
+whose title happens to be a folder name.  The marker goes away on the first
+rename, when the title arrives."
   (let ((title (shepherd-session-title session))
         (dir (file-name-nondirectory
               (directory-file-name (shepherd-session-cwd session)))))
@@ -166,27 +364,26 @@ does.  It changes as the session is named, so this is re-applied by
   (replace-regexp-in-string "\\<[0-9]+>\\'" "" name))
 
 (defun shepherd-transcript-sync-name (session)
-  "Rename SESSION's transcript buffer to match its current title.
-Called from `shepherd-turn-hook', so a session is named by the time its
-first turn ends, and from `shepherd-transcript-open'.
-
-The comparison ignores the `\<N>' suffix that `rename-buffer' adds when two
-sessions share a title: without that, the check fails for the second
-session on every turn boundary and renames it forever, since its name never
-equals the bare base.  Renaming only on a real change keeps `buffer-list'
-order stable, which is what makes `C-x b' predictable."
-  (when-let* ((buffer (shepherd-session-buffer session)))
+  "Rename SESSION's conversation and activity buffers to match its title.
+Ignore duplicate-name suffixes so repeated updates keep buffer-list order."
+  (dolist (buffer (list (shepherd-session-buffer session)
+                       (shepherd-session-activity-buffer session)))
     (when (buffer-live-p buffer)
-      (let ((wanted (shepherd--transcript-buffer-name session)))
+      (let ((wanted (if (eq buffer (shepherd-session-buffer session))
+                        (shepherd--transcript-buffer-name session)
+                      (shepherd--activity-buffer-name session))))
         (unless (string= (shepherd--buffer-name-base (buffer-name buffer)) wanted)
           (with-current-buffer buffer
             (rename-buffer wanted t)))))))
 
-(defun shepherd-transcript-open (session)
-  "Show SESSION's transcript, rendering it if the buffer is new.
-Rendering is a full rebuild from the session's blocks, which is what makes
-a closed view harmless: there is no state in the buffer that is not
-derived from the blocks."
+(defun shepherd-transcript-open (session &optional display)
+  "Show SESSION's conversation, rebuilding it from the session's blocks.
+Closing a view is harmless: buffer text and markers are disposable.
+
+DISPLAY is the action passed to `pop-to-buffer', or nil for its default.
+A mouse click in the session list passes an action that shows the transcript
+in another window, so the row you clicked stays visible and a second click
+opens another session instead of replacing the first."
   (let ((buffer (shepherd-session-buffer session)))
     (unless (buffer-live-p buffer)
       (setq buffer (generate-new-buffer
@@ -195,10 +392,79 @@ derived from the blocks."
         (shepherd-mode)
         (setq-local shepherd--session session))
       (setf (shepherd-session-buffer session) buffer))
+    (with-current-buffer buffer
+      (setq-local default-directory (shepherd-session-cwd session)))
     (shepherd-transcript-sync-name session)
-    (pop-to-buffer buffer)
+    (pop-to-buffer buffer display)
     (shepherd-transcript-render session)
+    (with-current-buffer buffer
+      (setq shepherd--table-layout-width (shepherd-table-effective-width))
+      (shepherd--cancel-table-reflow))
+    ;; Opening the transcript is reading it: the mark exists to draw the
+    ;; reader here, and it has done its job.
+    (shepherd--mark-read session)
     buffer))
+
+(defun shepherd--activity-buffer-name (session)
+  "Return the base buffer name for SESSION's execution trace."
+  (concat "*shepherd activity: "
+          (substring (shepherd--transcript-buffer-name session) 11 -1) "*"))
+
+(defun shepherd-activity-open (session prompt &optional display)
+  "Show SESSION's execution trace for real turn PROMPT.
+DISPLAY is a `display-buffer' action.  By default, reuse a visible activity
+window or open an ordinary second window, leaving the conversation intact.
+Users can choose a side window through `display-buffer-alist'."
+  (unless (and (eq (shepherd-block-kind prompt) 'prompt)
+               (eq (shepherd-block-turn prompt) prompt)
+               (memq prompt (shepherd-session-blocks session)))
+    (user-error "No real turn selected"))
+  (let* ((buffer (shepherd-session-activity-buffer session))
+         (new (not (buffer-live-p buffer)))
+         changed)
+    (when new
+      (setq buffer (generate-new-buffer (shepherd--activity-buffer-name session)))
+      (with-current-buffer buffer
+        (shepherd-activity-mode)
+        (setq-local shepherd--session session))
+      (setf (shepherd-session-activity-buffer session) buffer))
+    (with-current-buffer buffer
+      (setq changed (not (eq shepherd--activity-turn prompt)))
+      (setq-local shepherd--activity-turn prompt
+                  default-directory (shepherd-session-cwd session)))
+    (shepherd-transcript-sync-name session)
+    (let ((window (display-buffer
+                   buffer (or display
+                              `((display-buffer-reuse-window display-buffer-pop-up-window)
+                                (inhibit-same-window . ,(not (eq (current-buffer) buffer))))))))
+      (when (window-live-p window) (select-window window)))
+    (shepherd-activity-render session)
+    (with-current-buffer buffer
+      (when (or new changed)
+        (goto-char (if (and (eq prompt (shepherd-session-turn-prompt session))
+                           (shepherd-busy-p session))
+                       (point-max)
+                     (point-min))))
+      (setq shepherd--table-layout-width (shepherd-table-effective-width))
+      (shepherd--cancel-table-reflow))
+    buffer))
+
+(defun shepherd-show-activity ()
+  "Open the execution trace for the turn at point, or the active turn."
+  (interactive)
+  (let* ((session (shepherd--current-session))
+         (block (shepherd-block-at (point)))
+         (prompt (or (and block (if (eq (shepherd-block-kind block) 'prompt)
+                                   block (shepherd-block-turn block)))
+                     (and (eq shepherd--view-kind 'activity) shepherd--activity-turn)
+                     (shepherd-session-turn-prompt session))))
+    (unless prompt (user-error "No conversation turn yet"))
+    (shepherd-activity-open session prompt)))
+
+(defun shepherd-show-conversation ()
+  "Show the conversation belonging to this activity buffer."
+  (interactive)
+  (shepherd-transcript-open (shepherd--current-session)))
 
 ;;;; Mode line
 
@@ -212,8 +478,11 @@ duration reads as if it were still working."
 
 (defun shepherd--mode-line-status (session)
   "Return a mode line fragment for SESSION.
-Turn state first, then the title, then the option values, so a busy session
-is obvious at a glance and everything else stays visible while working."
+Turn state first, then the option values, so a busy session is obvious at a
+glance and everything else stays visible while working.  The session's name
+is deliberately absent: it is the buffer's name, which `mode-line-format'
+already shows a few columns to the left, and repeating it only costs
+width."
   (when session
     (list " ["
           (propertize (shepherd--state session)
@@ -222,8 +491,6 @@ is obvious at a glance and everything else stays visible while working."
                               (shepherd--status-face
                                (shepherd-session-status session))))
           "]"
-          " "
-          (propertize (shepherd-session-label session) 'face 'bold)
           (when-let* ((mode (shepherd-config-value session "mode")))
             (unless (equal mode "default")
               (concat " " (propertize mode 'face 'font-lock-keyword-face))))
@@ -241,9 +508,7 @@ is obvious at a glance and everything else stays visible while working."
 
 ;;;; Turns
 
-;; `shepherd--session' (the buffer's session) and `shepherd--at-end-p' (whether
-;; the view is following the tail) live in the transcript module; they are
-;; declared there and used from here.
+;; `shepherd--session' and the output-follow state live in the transcript module.
 
 (defun shepherd--current-session ()
   "Return the session in the current buffer, or signal a user error."
@@ -288,6 +553,15 @@ overhead."
    (list (shepherd--read-prompt (shepherd--current-session))))
   (shepherd-send-prompt (shepherd--current-session) text))
 
+(defun shepherd-stop-turn ()
+  "Stop the turn running in this buffer, or reconnect an errored session.
+For a running turn, only the turn is aborted: its process stays alive and the
+session goes back to idle once the agent settles it.  In error state, replace
+the process and resume the same saved conversation instead.  A queued prompt
+is taken back rather than sent, and a notice keeps its text recoverable."
+  (interactive)
+  (shepherd-cancel-turn (shepherd--current-session)))
+
 ;;;; Starting and switching sessions
 
 (defun shepherd-project-root (&optional directory)
@@ -314,14 +588,42 @@ relying on `project-current' to route through it."
                 (equal (shepherd-session-id session) session-id))
               shepherd--sessions))
 
+(defun shepherd--read-directory ()
+  "Ask for the directory to start a session in.
+Completion runs over projectile's known projects when it is available,
+because those are the few directories a session is actually started in;
+`read-directory-name' is the fallback and also lets any other directory be
+chosen.  Prompting is the point: `shepherd-new' used to silently take the
+current buffer's project root, which cannot start a session anywhere the
+user is not already looking."
+  (let ((root (shepherd-project-root)))
+    (if (and (fboundp 'projectile-known-projects)
+             (projectile-known-projects))
+        (let* ((projects (mapcar #'file-name-as-directory
+                                 (projectile-known-projects)))
+               (choice (completing-read "Start session in: "
+                                        projects nil nil nil nil root)))
+          (expand-file-name choice))
+      (read-directory-name "Start session in: " root))))
+
 ;;;###autoload
 (defun shepherd-new (&optional directory)
-  "Start an omp session in DIRECTORY, defaulting to the project root."
-  (interactive)
-  (let* ((root (shepherd-project-root directory))
+  "Start an omp session in DIRECTORY, asking for one when called interactively.
+The prompt starts at the current project root, so the common case of
+starting in the project being edited is a single RET."
+  (interactive (list (shepherd--read-directory)))
+  (let* ((root (file-name-as-directory
+                (expand-file-name (or directory (shepherd-project-root)))))
          (session (shepherd-start root)))
     (message "Starting omp in %s…" root)
     (shepherd-transcript-open session)))
+
+;;;###autoload
+(defun shepherd-new-in-project ()
+  "Start an omp session in the current project without prompting.
+Project discovery follows `shepherd-project-root'."
+  (interactive)
+  (shepherd-new (shepherd-project-root)))
 
 ;;;###autoload
 (defun shepherd-send-to-project (prompt)
@@ -411,12 +713,13 @@ duplicates when it was not."
                    nil t)))
       (nth (cl-position choice labels :test #'equal) candidates))))
 
-(defun shepherd--open-session-id (session-id)
+(defun shepherd--open-session-id (session-id &optional display)
   "Open SESSION-ID's transcript, resuming it from the agent's store if needed.
 The resumed session's `cwd' comes from the store rather than from the
-current buffer: ACP rejects a session id paired with a different directory."
+current buffer: ACP rejects a session id paired with a different directory.
+DISPLAY is forwarded to `shepherd-transcript-open'."
   (if-let* ((live (shepherd-live-session-for session-id)))
-      (shepherd-transcript-open live)
+      (shepherd-transcript-open live display)
     (let ((recorded (cl-find-if (lambda (entry)
                                   (equal (plist-get entry :id) session-id))
                                 (shepherd-recorded))))
@@ -424,7 +727,7 @@ current buffer: ACP rejects a session id paired with a different directory."
         (user-error "No session with id %s" session-id))
       (let ((session (shepherd-start (plist-get recorded :cwd) nil session-id)))
         (message "Resuming %s…" (or (plist-get recorded :title) session-id))
-        (shepherd-transcript-open session)))))
+        (shepherd-transcript-open session display)))))
 
 (defun shepherd--open-candidate (entry)
   "Open the session described by candidate ENTRY."
@@ -460,36 +763,165 @@ label refers to."
       (user-error "That session is already live; use M-x shepherd-switch"))
     (shepherd--open-candidate choice)))
 
+;;;###autoload
+(defun shepherd-delete-session ()
+  "Permanently delete a live or stored session after confirmation.
+Use this transcript's session, the selected sessions-list row, or completion
+elsewhere.  Stop Shepherd-owned processes before asking omp to delete saved
+history, artifacts and backups.  Only confirmed deletion closes transcript
+views; a failure leaves them and local names available.
+Other omp clients can recreate the session, so stop them first."
+  (interactive)
+  (let* ((entry
+          (cond
+           ((derived-mode-p 'shepherd-mode)
+            (cons 'live (or shepherd--session
+                            (user-error "No session in this transcript"))))
+           ((derived-mode-p 'shepherd-list-mode)
+            (shepherd-list--entry-at-point))
+           (t
+            (let ((choice (shepherd--read-session-choice)))
+              (if-let* ((session (plist-get choice :session)))
+                  (cons 'live session)
+                (cons 'stored (plist-get choice :recorded)))))))
+         (live (eq (car entry) 'live))
+         (data (cdr entry))
+         (id (if live (shepherd-session-id data) (plist-get data :id)))
+         (cwd (if live (shepherd-session-cwd data) (plist-get data :cwd)))
+         (name (if live (shepherd-session-label data)
+                 (let ((title (or (plist-get data :title) "")))
+                   (if (string-empty-p title) "unnamed" title)))))
+    (unless (and (stringp id) (not (string-empty-p id)))
+      (user-error "Session is still initializing; no session ID to delete"))
+    (when (yes-or-no-p
+           (format "Permanently delete session %S [%s] in %s, including saved history, artifacts and backups? "
+                   name id cwd))
+      (let ((inhibit-quit t))
+        (unwind-protect
+            (progn
+              (unless (shepherd--delete-session-data id cwd)
+                (error "Session deletion was not confirmed"))
+              (dolist (buffer (buffer-list))
+                (with-current-buffer buffer
+                  (when (and (derived-mode-p 'shepherd-mode)
+                             (local-variable-p 'shepherd--session)
+                             shepherd--session
+                             (equal (shepherd-session-id shepherd--session) id))
+                    (kill-buffer buffer))))
+              (shepherd-costs-forget-session id))
+          (shepherd-refresh-list))))))
+
 ;;;; Sessions list
 
 (defvar-keymap shepherd-list-mode-map
   :doc "Keymap for `shepherd-list-mode'.
 
-Same rule as `shepherd-mode': commands under `C-c', nothing else, so the
-buffer never takes a key away from evil.  `RET' opens the session at point,
-which is the one thing a list is for and the one key `special-mode' users
-expect."
+Single-key actions operate on session rows; headings fold with RET or TAB."
   "RET" #'shepherd-list-visit
-  "C-c o" #'shepherd-list-visit
-  "C-c g" #'shepherd-list-refresh
-  "C-c r" #'shepherd-resume
-  "C-c s" #'shepherd-switch
-  "C-c k" #'shepherd-list-kill
-  "C-c R" #'shepherd-list-rename
-  "C-c a" #'shepherd-list-switch-approval)
+  "g"   #'shepherd-list-refresh
+  "r"   #'shepherd-resume
+  "s"   #'shepherd-switch
+  "k"   #'shepherd-list-kill
+  "d"   #'shepherd-delete-session
+  "m"   #'shepherd-list-mark-read
+  "R"   #'shepherd-list-rename
+  "a"   #'shepherd-list-switch-approval
+  "N"   #'shepherd-new
+  "q"   #'quit-window
+  "?"   #'describe-mode
+  "n"   #'magit-section-forward
+  "p"   #'magit-section-backward
+  "C-n" #'magit-section-forward
+  "C-p" #'magit-section-backward
+  "C-j" #'magit-section-forward
+  "C-k" #'magit-section-backward
+  "TAB" #'shepherd-list-toggle-section
+  "S-TAB" #'shepherd-list-cycle-sections
+  "<backtab>" #'shepherd-list-cycle-sections
+  "^"   #'magit-section-up
+  "M-n" #'magit-section-forward-sibling
+  "M-p" #'magit-section-backward-sibling
+  "<mouse-1>" #'shepherd-list-mouse-visit
+  "<mouse-2>" #'shepherd-list-mouse-visit)
 
-(define-derived-mode shepherd-list-mode special-mode "shepherd-sessions"
-  "Major mode for listing live shepherd sessions."
+(defvar-local shepherd-list--refresh-timer nil
+  "Timer repainting elapsed runtime while a live session is busy.")
+
+(defun shepherd-list--stop-refresh-timer ()
+  "Cancel and clear this list buffer's runtime repaint timer."
+  (when shepherd-list--refresh-timer
+    (cancel-timer shepherd-list--refresh-timer)
+    (setq shepherd-list--refresh-timer nil)))
+
+(defun shepherd-list--refresh-tick (buffer)
+  "Repaint cached sessions in the live list BUFFER."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when (derived-mode-p 'shepherd-list-mode)
+        (shepherd-list--refresh)))))
+
+(defun shepherd-list--sync-refresh-timer ()
+  "Keep a single runtime repaint timer only while a session is busy."
+  (if (and (derived-mode-p 'shepherd-list-mode)
+           (cl-some #'shepherd-busy-p shepherd--sessions))
+      (unless shepherd-list--refresh-timer
+        (setq shepherd-list--refresh-timer
+              (run-at-time 1 1 #'shepherd-list--refresh-tick
+                           (current-buffer))))
+    (shepherd-list--stop-refresh-timer)))
+
+(define-derived-mode shepherd-list-mode magit-section-mode "shepherd-sessions"
+  "Major mode for live and stored shepherd sessions.
+
+\\<shepherd-list-mode-map>Use \\[shepherd-list-visit] to open a row or fold a heading, and
+\\[shepherd-list-toggle-section] to fold a row's group.  Navigate sections with
+\\[magit-section-forward] and \\[magit-section-backward].  \\[shepherd-list-kill] stops
+only a live process; \\[shepherd-delete-session] permanently deletes a live or
+stored session after confirmation.  \\[describe-mode] shows all actions."
+  (shepherd--disable-line-numbers)
   (setq-local truncate-lines t)
+  (add-hook 'kill-buffer-hook #'shepherd-list--stop-refresh-timer nil t)
+  (add-hook 'change-major-mode-hook #'shepherd-list--stop-refresh-timer nil t)
+  (setq-local header-line-format
+              " RET open/fold  TAB fold  n/p navigate  N new  k stop  d delete  m read  R rename  a approval  s switch  r resume  g refresh  q quit  ? help")
   (setq-local revert-buffer-function
               (lambda (&rest _) (shepherd-list--refresh))))
 
 (with-eval-after-load 'evil
-  ;; Same arrangement as `shepherd-mode': normal state for the leader and
-  ;; movement, and an intercept map so this buffer's `RET' wins over
-  ;; `evil-ret' without disturbing anything else.
   (evil-set-initial-state 'shepherd-list-mode 'normal)
-  (evil-make-intercept-map shepherd-list-mode-map 'normal))
+  ;; Intercept only this mode's own keys.  Promoting the entire derived
+  ;; map would also promote inherited suppression, SPC and search bindings,
+  ;; taking ordinary motions and the user's leader away from Evil.
+  (define-key shepherd-list-mode-map [intercept-state] nil)
+  (let ((aux (evil-get-auxiliary-keymap shepherd-list-mode-map 'normal t t)))
+    ;; Unlike `map-keymap', this does not traverse the parent keymap.
+    (map-keymap-internal
+     (lambda (event binding)
+       (unless (memq event '(normal-state intercept-state override-state))
+         (define-key aux (vector event) binding)))
+     shepherd-list-mode-map))
+  (evil-make-intercept-map shepherd-list-mode-map 'normal t))
+
+(defclass shepherd-list-root-section (magit-section) ()
+  "Root section of the shepherd sessions list.")
+
+(defclass shepherd-list-group-section (magit-section) ()
+  "A group of sessions, identified by its heading name.")
+
+(defclass shepherd-list-live-section (magit-section) ()
+  "A row whose value is a live shepherd session.")
+
+(defclass shepherd-list-stored-section (magit-section) ()
+  "A row whose value is a stored session entry.")
+
+(cl-defmethod magit-section-ident-value ((section shepherd-list-live-section))
+  "Identify SECTION by session id, or the session object during startup."
+  (let ((session (oref section value)))
+    (or (shepherd-session-id session) session)))
+
+(cl-defmethod magit-section-ident-value ((section shepherd-list-stored-section))
+  "Identify SECTION by stored session id, independent of its other fields."
+  (plist-get (oref section value) :id))
 
 (defconst shepherd-list-buffer-name "*shepherd sessions*"
   "Name of the sessions list buffer.")
@@ -508,59 +940,95 @@ and never grows past the width reserved for it."
           ((< seconds 86400) (format "%dh" (/ seconds 3600)))
           (t (format "%dd" (/ seconds 86400))))))
 
-(defun shepherd--day-rank (time)
-  "Return (HEADING . RANK) for TIME.
-Rank orders the headings by distance: Today 0, Yesterday 1, a weekday its
-day count, then the wider buckets.  Sorting the headings by name instead
-would put \"Older\" before \"Previous 30 days\" and order weekdays
-alphabetically rather than by how long ago they were."
-  (let* ((today (time-to-days nil))
-         (when (time-to-days time))
-         (days (- today when)))
-    (cond ((<= days 0) (cons "Today" 0))
-          ((= days 1) (cons "Yesterday" 1))
-          ((<= days 6) (cons (format-time-string "%A" time) days))
-          ((<= days 30) (cons "Previous 30 days" 7))
-          (t (cons "Older" 8)))))
+(defun shepherd--day-rank (time &optional now)
+  "Return (HEADING . RANK) for TIME relative to NOW, defaulting to today.
+After Today and Yesterday, use weekdays within the current Monday-Sunday
+week, then Last week, Earlier this month, Last month, and Older.
+Ranks keep the groups chronological rather than alphabetic."
+  (let* ((now (or now (current-time)))
+         (today (time-to-days now))
+         (day (time-to-days time))
+         (days (- today day))
+         (current (decode-time now))
+         (stamp (decode-time time))
+         (month (decoded-time-month current))
+         (year (decoded-time-year current))
+         (this-week-start (- today
+                             (mod (1- (decoded-time-weekday current)) 7)))
+         (last-week-start (- this-week-start 7)))
+    (cond
+     ((<= days 0) (cons "Today" 0))
+     ((= days 1) (cons "Yesterday" 1))
+     ((>= day this-week-start) (cons (format-time-string "%A" time) days))
+     ((>= day last-week-start) (cons "Last week" 7))
+     ((and (= (decoded-time-year stamp) year)
+           (= (decoded-time-month stamp) month))
+      (cons "Earlier this month" 8))
+     ((and (= (decoded-time-year stamp) (if (= month 1) (1- year) year))
+           (= (decoded-time-month stamp) (if (= month 1) 12 (1- month))))
+      (cons "Last month" 9))
+     (t (cons "Older" 10)))))
 
-(defun shepherd--needs-attention-p (session)
-  "Non-nil when SESSION is waiting on the user.
-A busy session is working, not waiting; the interesting case is a session
-that has stopped with something for the reader to answer."
-  (and (not (shepherd-busy-p session))
-       (eq (shepherd-session-status session) 'waiting)))
+(defun shepherd-list--entry-time (entry)
+  "Return the sorting timestamp for live or stored ENTRY.
+
+The two kinds answer different questions.  A live row uses when you last
+sent it a prompt -- `shepherd-session-last-activity', which nothing else
+stamps, so a streaming reply cannot move a row.  A stored row can only use
+omp's `:updated', because `session/list' carries nothing else: it moves on
+agent writes too.  So a stored row may sort above a live one whose prompt was
+sent later, and the two keys only disagree for a session that has been
+written to since its last prompt.
+
+Using prompt time for stored rows would mean reading the tail of every
+session's jsonl on every refresh, which is one file per row for a value that
+only orders the row relative to others."
+  (or (if (eq (car entry) 'live)
+          (shepherd-session-last-activity (cdr entry))
+        (plist-get (cdr entry) :updated))
+      0))
 
 (defun shepherd-list--entries ()
-  "Return (HEADING . SESSIONS) groups for display, empty ones omitted.
-Attention first, then day buckets by distance, most recent first within
-each group."
+  "Return (HEADING . ENTRIES) groups of live and last-fetched stored sessions.
+Each entry is (LIVE . SESSION) or (STORED . ENTRY), as returned by
+`shepherd-list--entry-at-point'.  Live sessions replace stored copies.
+Date buckets are chronological, newest first within each group.
+Keep fetched history visible regardless of age.  Never fetch here: redraws
+also run inside process filters."
   (let ((groups (make-hash-table :test #'equal))
-        (ranks (make-hash-table :test #'equal)))
+        (ranks (make-hash-table :test #'equal))
+        (live-ids (make-hash-table :test #'equal))
+        (now (current-time))
+        entries)
     (dolist (session shepherd--sessions)
-      (let* ((activity (shepherd-session-last-activity session))
-             (attention (shepherd--needs-attention-p session))
-             (pair (if attention
-                       (cons "Needs attention" -1)
-                     (shepherd--day-rank (or activity (seconds-to-time 0)))))
+      (when (shepherd-session-id session)
+        (puthash (shepherd-session-id session) t live-ids))
+      (push (cons 'live session) entries))
+    (dolist (entry shepherd--recorded-cache)
+      (unless (gethash (plist-get entry :id) live-ids)
+        (push (cons 'stored entry) entries)))
+    (dolist (entry entries)
+      (let* ((pair (shepherd--day-rank (shepherd-list--entry-time entry) now))
              (heading (car pair)))
-        (puthash heading (cons session (gethash heading groups)) groups)
+        (push entry (gethash heading groups))
         (puthash heading (cdr pair) ranks)))
-    ;; A heading with no sessions is not information; drop it rather than
-    ;; printing an empty group.
     (mapcar (lambda (heading)
               (cons heading
                     (sort (gethash heading groups)
                           (lambda (a b)
-                            (> (or (shepherd-session-last-activity a) 0)
-                               (or (shepherd-session-last-activity b) 0))))))
+                            (> (shepherd-list--entry-time a)
+                               (shepherd-list--entry-time b))))))
             (sort (hash-table-keys groups)
                   (lambda (a b)
-                    (let ((ra (gethash a ranks)) (rb (gethash b ranks)))
-                      (if (= ra rb) (string< a b) (< ra rb))))))))
+                    (< (gethash a ranks) (gethash b ranks)))))))
 
 (defun shepherd--state (session)
   "Return the display state string for SESSION."
   (cond
+   ;; The turn is still in flight until the agent resolves it, so without
+   ;; this a stop would look like nothing happened for however long the
+   ;; abort takes.
+   ((shepherd-session-cancelling session) "stopping")
    ((shepherd-busy-p session) "running")
    (t (pcase (shepherd-session-status session)
         ('starting "starting")
@@ -568,138 +1036,243 @@ each group."
         ('error "error")
         (_ (format "%s" (shepherd-session-status session)))))))
 
-(defun shepherd--list-row (session)
-  "Return a propertized list row for SESSION.
-Fixed columns -- state, title, directory, model, cost -- so the eye can
-scan one column at a time, which is what makes a list of chats legible."
-  (let ((title (shepherd-session-label session))
-        (dir (abbreviate-file-name
-              (directory-file-name (shepherd-session-cwd session))))
-        (model (or (shepherd-model-label session) ""))
-        (cost (if-let* ((session-cost (shepherd-session-cost session)))
-                  (format "$%.4f" session-cost)
-                ""))
-        (timer (or (shepherd--timer-label session) "")))
+(defun shepherd-list--row-columns (entry)
+  "Return propertized display columns for live or stored ENTRY.
+The fourth column holds a live model or a stored update date.  Runtime is
+part of a live status only while `shepherd--timer-label' supplies it."
+  (let* ((live (eq (car entry) 'live))
+         (data (cdr entry))
+         (timer (and live (shepherd--timer-label data)))
+         (state (if live (shepherd--state data) "stored"))
+         (title (if live
+                    (shepherd-session-label data)
+                  (let ((title (or (plist-get data :title) "")))
+                    (if (string-empty-p title)
+                        (substring (plist-get data :id) 0 8)
+                      title))))
+         (dir (abbreviate-file-name
+               (directory-file-name
+                (if live (shepherd-session-cwd data) (plist-get data :cwd)))))
+         (model-or-updated
+          (if live
+              (or (shepherd-model-label data) "")
+            (format-time-string
+             "%Y-%m-%d %H:%M"
+             (seconds-to-time (or (plist-get data :updated) 0)))))
+         (approval (if live (or (shepherd-approval-label data) "") ""))
+         (cost (if-let* ((amount (and live (shepherd-session-cost data))))
+                   (format "$%.4f" amount)
+                 "")))
+    (list
+     (propertize (if timer (format "%s (%s)" state timer) state)
+                 'face (if live
+                           (if (shepherd-busy-p data)
+                               'shepherd-busy
+                             (shepherd--status-face (shepherd-session-status data)))
+                         'shadow))
+     ;; An unread title is drawn in the unread face rather than given its own
+     ;; column: a marker column would be blank in every read row, which is
+     ;; most of them, and the title is what the reader scans for anyway.
+     (propertize title 'face (if (and live (shepherd-session-unread data))
+                                 'shepherd-unread
+                               'bold))
+     (propertize dir 'face 'shadow)
+     (propertize model-or-updated 'face (if live 'font-lock-constant-face 'shadow))
+     (propertize approval 'face 'shepherd-approval)
+     (propertize cost 'face 'shadow))))
+
+(defun shepherd-list--layout (groups)
+  "Return (WIDTHS . ROWS) for the cached entry GROUPS.
+ROWS maps each entry to its display columns, computed once for this redraw.
+Widths use the longest displayed value, capped at 14 for status, 28 for
+title, 22 for directory, and 18 for model or update date.  Approval and
+cost retain their full widths.  Empty columns reserve no space."
+  (let ((widths (make-vector 6 0))
+        (rows (make-hash-table :test #'eq)))
+    (dolist (group groups)
+      (dolist (entry (cdr group))
+        (let ((columns (shepherd-list--row-columns entry)))
+          (puthash entry columns rows)
+          (cl-loop for column in columns
+                   for index from 0
+                   for limit across [14 28 22 18 nil nil]
+                   for width = (string-width column)
+                   do (aset widths index
+                            (max (aref widths index)
+                                 (if limit (min width limit) width)))))))
+    (cons widths rows)))
+
+(defun shepherd-list--row (columns widths)
+  "Return a list row from propertized COLUMNS and shared WIDTHS.
+Use one space between visible columns, padding only before another value
+in this row.  Trailing empty metadata never adds padding or separators."
+  (let ((last (cl-position-if-not #'string-empty-p columns :from-end t)))
     (concat
-     (propertize (format "  %-9s " (shepherd--state session))
-                 'face (if (shepherd-busy-p session)
-                           'shepherd-busy
-                         (shepherd--status-face (shepherd-session-status session))))
-     (propertize (format "%-34s " (truncate-string-to-width title 34 nil nil "…"))
-                 'face 'bold)
-     (propertize (format "%-28s " (truncate-string-to-width dir 28 nil nil "…"))
-                 'face 'shadow)
-     (propertize (format "%-18s " (truncate-string-to-width model 18 nil nil "…"))
-                 'face 'font-lock-constant-face)
-     (if-let* ((approval (shepherd-approval-label session)))
-         (propertize (format "%s " approval) 'face 'shepherd-approval)
-       "")
-     (propertize (format "%8s %5s" cost timer) 'face 'shadow)
+     "  "
+     (string-join
+      (cl-loop for column in columns
+               for width across widths
+               for index from 0
+               when (and last (<= index last) (> width 0))
+               collect (truncate-string-to-width
+                        column width nil (and (< index last) ?\s) "…"))
+      " ")
      "\n")))
 
-(defun shepherd-list--recorded-rows ()
-  "Insert the agent's stored sessions, minus any that are live.
-Without them a fresh Emacs shows an empty list and the only way back to
-yesterday's conversation is to remember it exists, which is the complaint
-this list exists to answer.  They are marked `stored' and opening one
-resumes it rather than creating a session.
-
-Only a warm cache is drawn.  Fetching the list spawns a short-lived agent
-process, and this redraw runs from `shepherd-turn-hook', i.e. inside a
-process filter at every turn boundary; blocking there would stall the turn
-it is meant to report.  `shepherd-list--entries' primes the cache from a
-command instead."
-  (let ((stored (cl-remove-if (lambda (entry)
-                                (shepherd-live-session-for (plist-get entry :id)))
-                              (shepherd--recorded-cached))))
-    (when stored
-      (insert (propertize (format "\nStored (%d)\n" (length stored))
-                          'face 'font-lock-keyword-face))
-      (dolist (entry (seq-take stored 40))
-        (let ((start (point)))
-          (insert (propertize "  stored    " 'face 'shadow)
-                  (propertize (format "%-34s "
-                                      (truncate-string-to-width
-                                       (or (and (not (string-empty-p (plist-get entry :title)))
-                                                (plist-get entry :title))
-                                           (substring (plist-get entry :id) 0 8))
-                                       34 nil nil "…"))
-                              'face 'bold)
-                  (propertize (format "%-28s "
-                                      (truncate-string-to-width
-                                       (abbreviate-file-name
-                                        (directory-file-name (plist-get entry :cwd)))
-                                       28 nil nil "…"))
-                              'face 'shadow)
-                  (propertize (format "  %s"
-                                      (format-time-string
-                                       "%Y-%m-%d %H:%M"
-                                       (seconds-to-time (or (plist-get entry :updated) 0))))
-                              'face 'shadow)
-                  "\n")
-          (put-text-property start (point) 'shepherd-recorded entry)))
-      (when (> (length stored) 40)
-        (insert (propertize (format "  … %d more; s switches over all of them\n"
-                                    (- (length stored) 40))
-                            'face 'shadow))))))
-
 (defun shepherd-list--refresh ()
-  "Redraw the sessions list, grouped by attention and recency."
-  (let ((inhibit-read-only t)
-        (point-at-entry (get-text-property (point) 'shepherd-session)))
+  "Redraw cached sessions, preserving selection and group visibility."
+  (let* ((inhibit-read-only t)
+         (section-at-entry (magit-current-section))
+         (group-at-entry
+          (and section-at-entry
+               (if (eq (oref section-at-entry type) 'shepherd-list-group-section)
+                   section-at-entry
+                 (oref section-at-entry parent))))
+         (group-index
+          (and group-at-entry magit-root-section
+               (cl-position group-at-entry (oref magit-root-section children)))))
     (erase-buffer)
-    (insert (propertize "shepherd sessions\n" 'face 'bold))
-    (let ((groups (shepherd-list--entries)))
-      (if (not groups)
-          (insert "\nNo live sessions.  M-x shepherd-new starts one.\n")
-        (dolist (group groups)
-          (insert (propertize (format "\n%s\n" (car group))
-                              'face 'font-lock-keyword-face))
-          (dolist (session (cdr group))
-            (let ((start (point)))
-              (insert (shepherd--list-row session))
-              (put-text-property start (point) 'shepherd-session session))))))
-    (shepherd-list--recorded-rows)
-    (when (null (shepherd--recorded-cached))
-      (insert (propertize "\nStored sessions load on g.\n" 'face 'shadow)))
-    (goto-char (point-min))
-    (when point-at-entry
-      (shepherd-list--goto-session point-at-entry))))
+    (magit-insert-section (shepherd-list-root-section)
+      (magit-insert-heading (propertize "shepherd sessions" 'face 'bold))
+      (let* ((groups (shepherd-list--entries))
+             (layout (shepherd-list--layout groups))
+             (widths (car layout))
+             (rows (cdr layout)))
+        (if (not groups)
+            (insert "\nNo sessions.  N starts one.\n")
+          (dolist (group groups)
+            (insert "\n")
+            (magit-insert-section (shepherd-list-group-section (car group))
+              (magit-insert-heading (car group))
+              (dolist (entry (cdr group))
+                (let ((row (shepherd-list--row (gethash entry rows) widths)))
+                  (if (eq (car entry) 'live)
+                      (magit-insert-section (shepherd-list-live-section (cdr entry))
+                        (insert row))
+                    (magit-insert-section (shepherd-list-stored-section (cdr entry))
+                      (insert row)))))))))
+      (when (null shepherd--recorded-cache)
+        (insert (propertize "\nStored sessions load on g.\n" 'face 'shadow))))
+    ;; Insertion remembers hidden flags; showing the root applies them to
+    ;; the newly inserted bodies using Magit's cached visibility state.
+    (magit-section-show magit-root-section)
+    (let* ((groups (oref magit-root-section children))
+           (target (or (shepherd-list--find-section section-at-entry)
+                       (shepherd-list--find-section group-at-entry)
+                       (nth (min (or group-index 0)
+                                 (max 0 (1- (length groups))))
+                            groups)
+                       magit-root-section)))
+      (goto-char (oref (shepherd-list--visible-section target) start)))
+    ;; Redraws from process filters do not run the post-command hook.
+    (magit-section-update-highlight t)
+    (shepherd-list--sync-refresh-timer)))
 
-(defun shepherd-list--goto-session (session)
-  "Move point to SESSION's line, if present."
-  (goto-char (point-min))
-  (let ((found nil))
-    (while (and (not found) (not (eobp)))
-      (if (eq (get-text-property (point) 'shepherd-session) session)
-          (setq found t)
-        (forward-line 1)))
-    (unless found (goto-char (point-min)))))
+(defun shepherd-list--find-section (old)
+  "Find OLD's new section by identity, independent of its group."
+  (when old
+    (let ((type (oref old type))
+          (identity (magit-section-ident-value old)))
+      (catch 'found
+        (magit-map-sections
+         (lambda (section)
+           (when (and (or (eq (oref section type) type)
+                          (and (memq type '(shepherd-list-live-section
+                                           shepherd-list-stored-section))
+                               (memq (oref section type)
+                                     '(shepherd-list-live-section
+                                       shepherd-list-stored-section))))
+                      (equal (magit-section-ident-value section) identity))
+             (throw 'found section))))
+        nil))))
+
+(defun shepherd-list--visible-section (section)
+  "Return SECTION or the heading of its outermost hidden ancestor."
+  (let ((parent (oref section parent)))
+    (while parent
+      (when (oref parent hidden)
+        (setq section parent))
+      (setq parent (oref parent parent))))
+  section)
+
+(defun shepherd-list-toggle-section ()
+  "Toggle the current group, including when point is on one of its rows."
+  (interactive)
+  (let ((section (magit-current-section)))
+    (when (memq (oref section type)
+                '(shepherd-list-live-section shepherd-list-stored-section))
+      (setq section (oref section parent)))
+    (unless (eq (oref section type) 'shepherd-list-group-section)
+      (user-error "No session group here"))
+    (magit-section-toggle section)
+    (goto-char (oref (shepherd-list--visible-section (magit-current-section)) start))
+    (magit-section-update-highlight t)))
+
+(defun shepherd-list-cycle-sections ()
+  "Cycle all groups, keeping the selected section visible."
+  (interactive)
+  (magit-section-cycle-global)
+  (goto-char (oref (shepherd-list--visible-section (magit-current-section)) start))
+  (magit-section-update-highlight t))
 
 (defun shepherd-list--session-at-point ()
-  "Return the live session on the current line."
-  (or (get-text-property (point) 'shepherd-session)
-      (user-error "No live session on this line")))
+  "Return the live session in the selected section."
+  (let ((section (magit-current-section)))
+    (if (eq (oref section type) 'shepherd-list-live-section)
+        (oref section value)
+      (user-error "No live session here"))))
 
 (defun shepherd-list--entry-at-point ()
-  "Return (LIVE . VALUE) for the line at point.
-VALUE is the session for a live row and the recorded entry for a stored
-one, so commands that only make sense for a live session can say so."
-  (if-let* ((session (get-text-property (point) 'shepherd-session)))
-      (cons 'live session)
-    (if-let* ((entry (get-text-property (point) 'shepherd-recorded)))
-        (cons 'stored entry)
-      (user-error "Nothing on this line"))))
+  "Return (LIVE . SESSION) or (STORED . ENTRY) for the selected row."
+  (let ((section (magit-current-section)))
+    (pcase (oref section type)
+      ('shepherd-list-live-section (cons 'live (oref section value)))
+      ('shepherd-list-stored-section (cons 'stored (oref section value)))
+      (_ (user-error "No session here")))))
 
-(defun shepherd-list-visit ()
-  "Open the transcript for the session at point.
-A stored row is resumed in its own directory, which is the only way ACP
-accepts an existing session id."
+(defconst shepherd-list-mouse-display-action
+  '(display-buffer-use-some-window
+    (inhibit-same-window . t)
+    (inhibit-switch-frame . nil))
+  "How a clicked row opens its transcript: in another window.
+`inhibit-same-window' keeps the list on screen, so a second click opens a
+second session rather than replacing the one just opened.  `use-some-window'
+rather than `pop-up-window' reuses an existing window when one is free
+instead of always splitting, which keeps the frame from filling with panes.")
+
+(defun shepherd-list-visit (&optional display)
+  "Open the selected session, or toggle the selected group heading.
+A stored row is resumed in its own directory, as required by ACP.
+DISPLAY is forwarded to `shepherd-transcript-open'; nil means `pop-to-buffer'
+decides, which is what RET gets."
   (interactive)
-  (let ((entry (shepherd-list--entry-at-point)))
-    (if (eq (car entry) 'live)
-        (shepherd-transcript-open (cdr entry))
-      (shepherd--open-session-id (plist-get (cdr entry) :id)))))
+  (if (eq (oref (magit-current-section) type) 'shepherd-list-group-section)
+      (shepherd-list-toggle-section)
+    (let ((entry (shepherd-list--entry-at-point)))
+      (if (eq (car entry) 'live)
+          (shepherd-transcript-open (cdr entry) display)
+        (shepherd--open-session-id (plist-get (cdr entry) :id) display)))))
+
+(defun shepherd-list-mouse-visit (event)
+  "Open the session clicked in EVENT in another window, or toggle a heading.
+Separate from `shepherd-list-visit' only in the display action: a click is
+aimed at a row the reader keeps wanting to see, while RET is a deliberate
+jump into the transcript."
+  (interactive "e")
+  (mouse-set-point event)
+  (shepherd-list-visit shepherd-list-mouse-display-action))
+
+(defun shepherd-list-mark-read ()
+  "Clear the unread mark on the session at point.
+Opening a session does this already; this is for dismissing the mark on a
+row whose answer you have read elsewhere, such as in the transcript of a
+sibling session."
+  (interactive)
+  (let ((session (shepherd-list--session-at-point)))
+    (unless (shepherd-session-unread session)
+      (user-error "Session is not marked unread"))
+    (setf (shepherd-session-unread session) nil)
+    (shepherd-list--refresh)))
 
 (defun shepherd-list-kill ()
   "Stop the session at point."
@@ -728,21 +1301,22 @@ accepts an existing session id."
 
 ;;;###autoload
 (defun shepherd-list ()
-  "Show the live sessions, then the agent's stored ones.
-The stored list is fetched here, by a command the user asked for, rather
-than from the redraw that runs at every turn boundary."
+  "Show live and stored sessions together, grouped by date.
+Fetch stored history here, from a command, rather than from the redraw
+that runs at every turn boundary."
   (interactive)
   (let ((buffer (get-buffer-create shepherd-list-buffer-name)))
     (with-current-buffer buffer
-      (shepherd-list-mode))
+      (unless (derived-mode-p 'shepherd-list-mode)
+        (shepherd-list-mode)))
     (pop-to-buffer buffer)
     (shepherd-list--refresh)
     (shepherd-list--refresh-stored)))
 
 (defun shepherd-list--refresh-stored ()
-  "Fetch the stored sessions and redraw the list.
-Runs after the live rows are already on screen, so a slow agent process
-delays only the second half of the buffer."
+  "Fetch stored history and merge it into the sessions timeline.
+Runs after cached rows are already visible, so a slow agent process does
+not delay the initial display."
   (when (get-buffer shepherd-list-buffer-name)
     (message "shepherd: fetching stored sessions…")
     (shepherd-recorded t)
@@ -869,23 +1443,28 @@ it would discard the answer being written."
 ;;;; Folds
 
 (defun shepherd-toggle-fold ()
-  "Fold or unfold the block at point."
+  "Toggle a tool, reasoning or image fold, or open an activity summary.
+Other block kinds have no foldable disclosure and signal a user error."
   (interactive)
   (let* ((session (shepherd--current-session))
          (block (shepherd-block-at (point))))
-    (unless block (user-error "Nothing to fold here"))
-    (shepherd--set-folded session block (not (shepherd-block-folded block)))))
+    (pcase (and block (shepherd-block-kind block))
+      ('activity
+       (shepherd-activity-open session (shepherd-block-turn block)))
+      ((or 'tool 'reasoning 'image)
+       (shepherd--set-folded session block (not (shepherd-block-folded block))))
+      (_ (user-error "Nothing to fold here")))))
 
 (defun shepherd-toggle-all-folds ()
-  "Fold or unfold every block in the transcript.
-The first foldable block decides the direction for all of them, so pressing
-this twice returns to the state it started in."
+  "Fold or unfold the detail blocks rendered in this buffer.
+The first foldable block decides the direction; other turns are untouched."
   (interactive)
   (let* ((session (shepherd--current-session))
-         (blocks (cl-remove-if-not (lambda (block)
-                                     (memq (shepherd-block-kind block)
-                                           '(tool reasoning)))
-                                   (reverse (shepherd-session-blocks session)))))
+         (blocks (cl-remove-if-not
+                  (lambda (block)
+                    (and (memq (shepherd-block-kind block) '(tool reasoning image))
+                         (shepherd--block-region block)))
+                  (reverse (shepherd-session-blocks session)))))
     (unless blocks (user-error "Nothing to fold"))
     (let ((target (not (shepherd-block-folded (car blocks)))))
       (dolist (block blocks)
@@ -928,9 +1507,11 @@ to follow all three."
       (with-current-buffer buffer
         (when (derived-mode-p 'shepherd-list-mode)
           (shepherd-list--refresh)))))
-  (when (buffer-live-p (shepherd-session-buffer session))
-    (with-current-buffer (shepherd-session-buffer session)
-      (force-mode-line-update))))
+  (dolist (buffer (list (shepherd-session-buffer session)
+                       (shepherd-session-activity-buffer session)))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (force-mode-line-update)))))
 
 (add-hook 'shepherd-turn-hook #'shepherd--after-turn)
 

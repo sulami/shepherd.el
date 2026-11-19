@@ -1,4 +1,5 @@
 ;;; shepherd-costs.el --- Reconcile omp's cost split  -*- lexical-binding: t; -*-
+;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;; Copyright (C) 2026 Robin Schroer
 
@@ -327,6 +328,21 @@ withhold the split entirely rather than report a partial one."
           :advisors advisors)))
 
 ;;; Public interface
+
+(defun shepherd-costs-forget-session (session-id)
+  "Forget cached locations and file totals belonging to SESSION-ID.
+Remove transcript and side-file totals even when their location was already
+evicted.  Leave other sessions' caches and all files untouched."
+  (maphash (lambda (key _location)
+             (when (equal (cdr key) session-id)
+               (remhash key shepherd-costs--location-cache)))
+           shepherd-costs--location-cache)
+  (let ((pattern (concat "_" (regexp-quote session-id)
+                         "\\(?:\\.jsonl\\|/[^/]+\\)\\'")))
+    (maphash (lambda (path _totals)
+               (when (string-match-p pattern path)
+                 (remhash path shepherd-costs--totals-cache)))
+             shepherd-costs--totals-cache)))
 
 (defun shepherd-costs-breakdown (session)
   "Return SESSION's cost split as a plist, or nil when it cannot be trusted.

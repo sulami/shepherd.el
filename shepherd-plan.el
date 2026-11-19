@@ -1,4 +1,5 @@
 ;;; shepherd-plan.el --- Show the agent's plan and offer its commands  -*- lexical-binding: t; -*-
+;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;; Copyright (C) 2026 Robin Schroer
 
@@ -15,14 +16,14 @@
 ;;
 ;; Plans are read as structured entries, never parsed out of prose.  omp
 ;; resends the full list after every `todo' tool call, so the newest update
-;; replaces the previous list wholesale and the renderer replaces the
-;; previous rendering wholesale too -- appending each plan would bury the
-;; transcript under near-identical checklists.
+;; replaces the previous list within its turn.  Earlier turns keep their
+;; checklists, while repeated updates do not bury the transcript under
+;; near-identical checklists.
 ;;
-;; Entry status is one of "pending", "in_progress" or "completed".  The
-;; current step is found by position (the first entry that is not
-;; "completed"), not by matching text, because a plan may well contain the
-;; same step text twice.
+;; Entry status is one of "pending", "in_progress" or "completed". Prefer
+;; the first in-progress entry, falling back to the first unfinished entry.
+;; Steps are identified by position, not text: a plan can contain the same
+;; step text twice. Live entries reset on a new turn; old blocks stay put.
 
 ;;; Code:
 
@@ -31,8 +32,10 @@
 (require 'shepherd-core)
 
 (declare-function shepherd--current-session "shepherd" ())
+(declare-function shepherd-activity-open "shepherd" (session prompt &optional display))
+(declare-function shepherd-transcript-open "shepherd" (session &optional display))
+(declare-function shepherd--block-region "shepherd-transcript" (block))
 (declare-function shepherd-view-refresh "shepherd-transcript" (session &optional block))
-(declare-function shepherd-view-rebuild "shepherd-transcript" (session))
 
 
 (defgroup shepherd nil
@@ -41,26 +44,29 @@
   :prefix "shepherd-")
 
 (defconst shepherd-plan-block-extra 'plan
-  "Tag marking a transcript block as the rendered plan.
-The plan is one block rather than a section appended to the buffer: an
-update replaces the block's text, and the view re-renders that block, so
-the reader never sees two checklists.")
+  "Tag marking a transcript block as a turn's rendered plan.
+Each turn's plan is one block: an update replaces that block's text, and
+the view re-renders it without changing the Activity drawer's fold state.")
 
 (defun shepherd-plan-entries (session)
   "Return SESSION's plan as a list of plists.
 Each entry has :content, :priority and :status, exactly as the agent sent
-them; an empty list means no plan has been received."
+them; an empty list means no plan has been received for this turn."
   (shepherd-session-plan session))
 
 (defun shepherd-plan-current (session)
   "Return (INDEX . ENTRY) for SESSION's current plan step, or nil.
-The current step is the first entry that is not completed.  Found by
-position because the same step text can legitimately appear twice in a
-plan, which makes text matching pick the wrong one."
-  (cl-loop for entry in (shepherd-plan-entries session)
-           for index from 0
-           unless (equal "completed" (plist-get entry :status))
-           return (cons index entry)))
+Prefer the first in-progress entry, then the first unfinished entry.
+Use position because duplicate step text can legitimately occur."
+  (let ((entries (shepherd-plan-entries session)))
+    (or (cl-loop for entry in entries
+                 for index from 0
+                 when (equal "in_progress" (plist-get entry :status))
+                 return (cons index entry))
+        (cl-loop for entry in entries
+                 for index from 0
+                 unless (equal "completed" (plist-get entry :status))
+                 return (cons index entry)))))
 
 (defun shepherd-plan-summary (session)
   "Return SESSION's progress as \"N/M done\", or nil when there is no plan."
@@ -88,23 +94,29 @@ what makes a long plan scannable at a glance."
           (t text))))
 
 (defun shepherd-insert-plan (&optional session)
-  "Render SESSION's plan into its transcript as one block.
-The block's text is replaced on every update, so the list the agent sends
-each time does not pile up as near-identical checklists.  With no plan, or
-an empty one, the block is removed: an empty checklist is noise, and a
-stale one would lie."
+  "Render SESSION's plan as one block belonging to its current turn.
+Updates replace that turn's checklist without changing earlier turns.
+With no real prompt, reuse the orphan plan block.  An empty plan removes
+its block while retaining the turn's activity summary.
+Interactively, show the plan in its turn's activity buffer, or in the
+conversation when no real prompt owns it; signal a user error if absent.
+Noninteractive updates never select another buffer or window."
   (interactive (list (shepherd--current-session)))
   (let* ((entries (shepherd-plan-entries session))
          (current (shepherd-plan-current session))
+         (turn (shepherd-session-turn-prompt session))
          (block (cl-find-if (lambda (block)
-                              (eq (shepherd-block-extra block) 'plan))
+                              (and (eq (shepherd-block-extra block) 'plan)
+                                   (eq (shepherd-block-turn block) turn)))
                             (shepherd-session-blocks session))))
+    ;; A process reset clears live entries, not the retained checklist.
+    ;; Only an incoming empty update may remove that historical block.
+    (when (and (called-interactively-p 'interactive) (null entries))
+      (user-error "No plan available for this session"))
     (cond
      ((null entries)
       (when block
-        (setf (shepherd-session-blocks session)
-              (delq block (shepherd-session-blocks session)))
-        (shepherd-view-rebuild session)))
+        (shepherd--remove-block session block)))
      (t
       (let ((text (concat (shepherd-plan-summary session) "\n"
                           (mapconcat (lambda (entry)
@@ -116,14 +128,21 @@ stale one would lie."
         (if block
             (progn
               (shepherd--replace-block-text block text)
-              (shepherd-view-refresh session))
-          ;; The plan is a row in the transcript like any other, so a turn
-          ;; shows it where the agent sent it rather than at the buffer's end.
-          (let ((block (shepherd--start-block session 'plan nil)))
+              (shepherd-view-refresh session block))
+          ;; Core places the plan in this turn's activity group, or leaves
+          ;; it as an orphan when no real prompt owns it.
+          (progn
+            (setq block (shepherd--start-block session 'plan nil))
             (setf (shepherd-block-extra block) 'plan
                   (shepherd-block-title block) "Plan")
             (shepherd--replace-block-text block text)
-            (shepherd-view-refresh session))))))))
+            (shepherd-view-refresh session block))))))
+    (when (called-interactively-p 'interactive)
+      (if turn
+          (shepherd-activity-open session turn)
+        (shepherd-transcript-open session))
+      (when-let* ((region (shepherd--block-region block)))
+        (goto-char (car region))))))
 
 ;;; Slash commands
 
