@@ -34,6 +34,7 @@
 
 (require 'cl-lib)
 (require 'json)
+(require 'shepherd-mcp)
 
 (defgroup shepherd nil
   "Run and observe omp sessions from Emacs."
@@ -49,6 +50,58 @@ When nil, search `exec-path' and then the mise install location."
   "Extra command line arguments passed after `acp'.
 Useful for `--profile' or `--model'."
   :type '(repeat string))
+
+(defcustom shepherd-mcp-servers nil
+  "MCP servers declared to omp for every session this client creates.
+omp in ACP mode ignores its own `mcp.json' entirely: the ACP client owns the
+server list, which is why `~/.omp/agent/mcp.json' has no effect here and the
+servers have to be named in `session/new', `session/load' and
+`session/resume'.  Each entry is a plist:
+
+  (:name \"filesystem\" :command \"npx\" :args (\"-y\" \"pkg\" \"/tmp\")
+   :env ((\"TOKEN\" . \"abc\")))
+  (:name \"api\" :type \"http\" :url \"https://example.com/mcp\"
+   :headers ((\"Authorization\" . \"Bearer token\")))
+
+`:name' is required.  `:type' is \"stdio\" when omitted, else \"http\" or
+\"sse\"; stdio takes `:command', `:args' and `:env', the remote transports
+take `:url' and `:headers'.  Environment and header values are sent
+literally: omp resolves a bare name from its own environment and runs a
+value starting with \"!\" as a command, so a secret can be kept out of this
+variable.
+
+A server that fails to connect does not cost the session: omp answers with
+`Internal error' plus that server's name and message in `data.details',
+shepherd drops it from the request, retries, and records a notice.  The
+remaining servers still connect.  Servers are connected when the process is
+created: an existing session keeps the list it started with until it is
+restarted, which changing its approval mode does.
+
+A remote server that needs OAuth is authorised with `shepherd-mcp-login',
+which stores the token in `shepherd-mcp-token-file' and sends it as the
+`Authorization' header.  omp's own MCP credentials are not used in ACP mode,
+so that login is the only way to give a session a token.
+
+MCP tools arrive as ordinary ACP tool calls and are mounted as `xd://'
+devices, so nothing else in this client has to know they exist.  omp treats
+them as write-tier, so under `always-ask' it denies them itself and never
+asks the client: `write' or `yolo' is required to use them.
+
+Servers added with `shepherd-mcp-add' are saved in `shepherd-mcp-file'
+instead, and are sent alongside these."
+  :type '(repeat sexp))
+
+(defcustom shepherd-mcp-file
+  (expand-file-name "shepherd-mcp-servers.el" user-emacs-directory)
+  "File where servers added with `shepherd-mcp-add' are saved.
+Kept apart from `shepherd-mcp-servers' so the commands never rewrite a value
+you set in your init file, and so an added server survives Emacs restarting.
+The file holds a list of plists in the same shape; when both places name a
+server, `shepherd-mcp-servers' is the one sent."
+  :type 'file)
+
+(defvar shepherd--mcp-file-servers nil
+  "Servers read from `shepherd-mcp-file'.")
 
 (defcustom shepherd-approval-mode 'yolo
   "Approval mode new sessions are started with, as omp's `--approval-mode'.
@@ -589,9 +642,14 @@ Returns the closed block, or nil when there was nothing open."
   (unless (eq prompt (car (shepherd-session-blocks session)))
     (setf (shepherd-session-blocks session)
           (cons prompt (delq prompt (shepherd-session-blocks session)))))
-  (setf (shepherd-block-turn prompt) prompt
-        (shepherd-session-plan session) nil
-        (shepherd-session-turn-prompt session) prompt))
+  (let ((previous (shepherd-session-turn-prompt session)))
+    (setf (shepherd-block-turn prompt) prompt
+          (shepherd-session-plan session) nil
+          (shepherd-session-turn-prompt session) prompt)
+    ;; Inbound prompts do not notify the whole session. Retire the cached
+    ;; summary and selected header after their owning turn has changed.
+    (when-let* ((activity (and previous (shepherd-block-activity previous))))
+      (shepherd-view-refresh session activity))))
 
 (defun shepherd--activity-for-turn (session)
   "Return SESSION's current activity group, creating its summary when needed."
@@ -966,6 +1024,140 @@ entry would never be resolved, and `shepherd-busy-p' keys off that table."
 
 ;;; Session lifecycle
 
+(defun shepherd--mcp-name-value-pairs (pairs)
+  "Return PAIRS as the vector of name/value objects omp expects.
+omp iterates these entries and rejects an object in their place with
+\"{} is not iterable\", so an absent or nil value has to become an empty
+vector rather than Lisp nil, which `json-serialize' writes as an object.
+Each pair is (NAME . VALUE) or (NAME VALUE); the value is sent literally,
+and a value that is exactly an environment variable's name is resolved by
+omp from its own environment."
+  (vconcat
+   (mapcar (lambda (pair)
+             (unless (consp pair)
+               (error "Expected (NAME . VALUE) pairs, got %S" pair))
+             (let ((name (car pair))
+                   (value (cdr pair)))
+               (when (consp value) (setq value (car value)))
+               `((name . ,(format "%s" name))
+                 (value . ,(format "%s" (or value ""))))))
+           pairs)))
+
+(defun shepherd--mcp-type (server)
+  "Return SERVER's transport as a string, defaulting to \"stdio\".
+`:type' may be written as a symbol, which is the natural Elisp spelling and
+would otherwise fall through the transport dispatch as an unknown value."
+  (let ((raw (plist-get server :type)))
+    (cond ((null raw) "stdio")
+          ((symbolp raw) (symbol-name raw))
+          ((stringp raw) raw)
+          (t (error "MCP server %s has a non-string :type: %S"
+                    (plist-get server :name) raw)))))
+
+(defun shepherd--mcp-args (server)
+  "Return SERVER's stdio `:args' as the vector omp expects.
+Only a list of strings is accepted: `vconcat' would turn a single string
+into one argument per character, which omp would pass to the command."
+  (let ((args (plist-get server :args))
+        (name (plist-get server :name)))
+    (cond
+     ((null args) [])
+     ((stringp args)
+      (error "MCP stdio server %s: :args must be a list of strings, not %S"
+             name args))
+     ((not (listp args))
+      (error "MCP stdio server %s: :args must be a list of strings, got %S"
+             name args))
+     (t
+      (dolist (arg args)
+        (unless (stringp arg)
+          (error "MCP stdio server %s: :args must be a list of strings, got %S"
+                 name arg)))
+      (vconcat args)))))
+
+(defun shepherd--mcp-server-entry (server)
+  "Return SERVER, a plist from `shepherd-mcp-servers', as an ACP McpServer.
+Fields omp rejects as an object are always sent as arrays, and `env' is
+mandatory for stdio even when empty: omp reads it unconditionally and
+answers a missing or non-array value with an opaque internal error."
+  (let* ((name (plist-get server :name))
+         (type (shepherd--mcp-type server))
+         (entry (list (cons 'name name) (cons 'type type))))
+    (when (string-empty-p (or name ""))
+      (error "MCP server entry has no :name: %S" server))
+    (pcase type
+      ("stdio"
+       (let ((command (plist-get server :command)))
+         (unless (and (stringp command) (not (string-empty-p command)))
+           (error "MCP stdio server %s has no :command" name))
+         (setq entry (append entry
+                             (list (cons 'command command)
+                                   (cons 'args (shepherd--mcp-args server))
+                                   (cons 'env (shepherd--mcp-name-value-pairs
+                                               (plist-get server :env))))))))
+      ((or "http" "sse")
+       (let ((url (plist-get server :url)))
+         (unless (and (stringp url) (not (string-empty-p url)))
+           (error "MCP %s server %s has no :url" type name))
+         (let* ((declared (plist-get server :headers))
+                (auth (shepherd-mcp--authorization-header server))
+                (headers (if auth
+                             (cons (cons "Authorization" auth) declared)
+                           declared)))
+           (setq entry (append entry
+                               (list (cons 'url url)
+                                     (cons 'headers
+                                           (shepherd--mcp-name-value-pairs headers))))))))
+      (other (error "MCP server %s has unknown :type %s" name other)))
+    entry))
+
+(defun shepherd--load-mcp-servers ()
+  "Read `shepherd-mcp-file' into `shepherd--mcp-file-servers'."
+  (setq shepherd--mcp-file-servers nil)
+  (when (file-readable-p shepherd-mcp-file)
+    (condition-case err
+        (with-temp-buffer
+          (insert-file-contents shepherd-mcp-file)
+          (let ((servers (read (current-buffer))))
+            (when (listp servers)
+              (setq shepherd--mcp-file-servers
+                    (cl-remove-if-not #'listp servers)))))
+      (error
+       ;; A damaged file costs the servers it lists, not the client.
+       (display-warning 'shepherd
+                        (format "Could not read %s: %s"
+                                shepherd-mcp-file (cadr err))
+                        :warning)))))
+
+(defun shepherd--save-mcp-servers ()
+  "Write `shepherd--mcp-file-servers' to `shepherd-mcp-file'."
+  (condition-case err
+      (with-temp-file shepherd-mcp-file
+        (insert ";; MCP servers declared to omp by shepherd; see `shepherd-mcp-add'.\n")
+        (let ((print-length nil) (print-level nil))
+          (prin1 shepherd--mcp-file-servers (current-buffer)))
+        (insert "\n"))
+    (error
+     (display-warning 'shepherd
+                      (format "Could not save %s: %s"
+                              shepherd-mcp-file (cadr err))
+                      :warning))))
+
+(shepherd--load-mcp-servers)
+
+(defun shepherd--reply-error (reply)
+  "Return REPLY's error as one readable line.
+ACP answers a failed `session/new' with `Internal error' in `message' and
+the cause in `data.details' -- for MCP that is the offending server's name
+and its connection error -- so the message alone says nothing useful."
+  (let ((error (alist-get 'error reply)))
+    (when error
+      (let ((message (alist-get 'message error))
+            (details (alist-get 'details (alist-get 'data error))))
+        (if (and details (not (equal details message)))
+            (format "%s: %s" message details)
+          message)))))
+
 (defun shepherd--spawn-process (session)
   "Create SESSION's omp process and return it.
 The process writes its stdout into a hidden buffer that nobody displays:
@@ -1118,7 +1310,49 @@ and retains any queued prompt; the failed original turn is not retried."
     (shepherd--handshake session callback session-id "session/resume")
     session))
 
-(defun shepherd--attach-session (session callback &optional session-id method)
+(defun shepherd--mcp-failure-server (reply &optional excluded)
+  "Return the NAME of the declared MCP server REPLY's error blames, or nil.
+omp answers a failed `session/new' or `session/resume' with `Internal error'
+and puts the cause in `data.details', which for a server that cannot connect
+is that server's name, a colon and its own message.  Matching against the
+declared names is what keeps this from treating an unrelated failure -- a bad
+cwd, an unreadable store -- as an MCP problem and silently dropping tools.
+
+EXCLUDED names are skipped: they were already dropped by an earlier retry.
+Without that, the same failure would be found again on every retry and the
+handshake would recurse until the stack ran out."
+  (let* ((error (alist-get 'error reply))
+         (details (alist-get 'details (alist-get 'data error))))
+    (when (stringp details)
+      (let ((server (cl-find-if (lambda (server)
+                                  (let ((name (plist-get server :name)))
+                                    (and (stringp name)
+                                         (not (string-empty-p name))
+                                         (not (member name excluded))
+                                         (string-prefix-p (concat name ": ") details))))
+                                (append shepherd-mcp-servers
+                                        shepherd--mcp-file-servers))))
+        (when server (plist-get server :name))))))
+
+(defun shepherd--mcp-servers-json (&optional excluded)
+  "Return every declared MCP server as the JSON array omp expects.
+EXCLUDED names are left out, which is how the handshake retry drops one
+server without losing the others.  `shepherd-mcp-servers' wins over
+`shepherd-mcp-file' when both name the same server, so a value set in the
+init file is never shadowed by one added interactively.  An empty list has
+to stay `[]': omp iterates the field, and `json-serialize' turns nil into an
+object, which makes every session fail to start."
+  (let ((seen (make-hash-table :test #'equal))
+        servers)
+    (dolist (server (append shepherd-mcp-servers shepherd--mcp-file-servers))
+      (let ((name (plist-get server :name)))
+        (unless (or (member name excluded)
+                    (gethash (format "%s" name) seen))
+          (puthash (format "%s" name) t seen)
+          (push server servers))))
+    (vconcat (mapcar #'shepherd--mcp-server-entry (nreverse servers)))))
+
+(defun shepherd--attach-session (session callback &optional session-id method excluded)
   "Attach SESSION to SESSION-ID, or create a new one, then call CALLBACK.
 
 Attaching to a stored session uses `session/load' by default: load replays
@@ -1130,40 +1364,81 @@ nothing else has to wait for them.
 METHOD overrides that choice.  A restart passes `session/resume', which
 picks the conversation up without replaying it: the blocks it would replay
 are already in the transcript, and a second copy is the only thing the user
-would see."
+would see.
+
+EXCLUDED is a list of MCP server names to leave out.  It is set by the retry
+below and is not a user option: a server that cannot connect must not cost
+the whole session.  `session/resume' -- which every approval-mode change and
+every reconnect uses -- fails outright on one such server, so without this a
+single bad entry locks the user out of the session they already had.  Only
+the server named in the error is dropped, and only for this attempt, so a
+second bad entry is found by the next retry instead of everything vanishing
+at once."
   (condition-case err
       (shepherd--request
        session (if session-id (or method "session/load") "session/new")
        (if session-id
            `((sessionId . ,session-id)
              (cwd . ,(shepherd-session-cwd session))
-             (mcpServers . []))
+             (mcpServers . ,(shepherd--mcp-servers-json excluded)))
          `((cwd . ,(shepherd-session-cwd session))
-           (mcpServers . [])))
+           (mcpServers . ,(shepherd--mcp-servers-json excluded))))
        (lambda (reply)
-         (cond
-          ((alist-get 'error reply)
-           (setf (shepherd-session-status session) 'error
-                 (shepherd-session-last-error session)
-                 (alist-get 'message (alist-get 'error reply))
-                 (shepherd-session-pending session) (make-hash-table :test #'eq)
-                 (shepherd-session-cancelling session) nil
-                 (shepherd-session-turn-started session) nil))
-          (t
-           (setf (shepherd-session-id session)
-                 (or (alist-get 'sessionId (alist-get 'result reply)) session-id)
-                 (shepherd-session-status session) 'idle
-                 (shepherd-session-last-error session) nil)
-           (shepherd--store-config-options
-            session (alist-get 'configOptions (alist-get 'result reply)))
-           ;; A stored session's own title comes from the agent's files; a
-           ;; live one is named after its first prompt below.
-           (when (and session-id (not (shepherd-session-user-titled session)))
-             (shepherd--apply-stored-title session session-id))))
-         (shepherd--notify session)
-         ;; Prompts typed before the process was ready go out now, in order.
-         (shepherd--flush-queued session)
-         (when callback (funcall callback session))))
+         (let ((retrying nil))
+           (cond
+            ((alist-get 'error reply)
+             (let ((culprit (shepherd--mcp-failure-server reply excluded)))
+               (if culprit
+                   ;; Retry without the server that failed.  The session is
+                   ;; worth more than one server's tools, and the entry stays
+                   ;; declared so the next start tries it again.
+                   (progn
+                     (setq retrying t)
+                     (shepherd--add-notice
+                      session
+                      (format "MCP server %s failed to connect and was skipped: %s"
+                              culprit
+                              (or (alist-get 'details
+                                             (alist-get 'data (alist-get 'error reply)))
+                                  "no details")))
+                     (shepherd--attach-session
+                      session callback session-id method (cons culprit excluded)))
+                 (setf (shepherd-session-status session) 'error
+                       (shepherd-session-last-error session)
+                       (shepherd--reply-error reply)
+                       (shepherd-session-pending session) (make-hash-table :test #'eq)
+                       (shepherd-session-cancelling session) nil
+                       (shepherd-session-turn-started session) nil))))
+            (t
+             (setf (shepherd-session-id session)
+                   (or (alist-get 'sessionId (alist-get 'result reply)) session-id)
+                   (shepherd-session-status session) 'idle
+                   (shepherd-session-last-error session) nil)
+             ;; Each skipped server already has its own notice with the
+             ;; reason; this is the one line that says the session as a
+             ;; whole is missing tools, which the per-server lines alone
+             ;; leave the reader to infer.
+             (when excluded
+               (shepherd--add-notice
+                session
+                (format "started without %d MCP server%s: %s"
+                        (length excluded)
+                        (if (= 1 (length excluded)) "" "s")
+                        (string-join (reverse excluded) ", "))))
+             (shepherd--store-config-options
+              session (alist-get 'configOptions (alist-get 'result reply)))
+             ;; A stored session's own title comes from the agent's files; a
+             ;; live one is named after its first prompt below.
+             (when (and session-id (not (shepherd-session-user-titled session)))
+               (shepherd--apply-stored-title session session-id))))
+           ;; The retry owns the rest of the handshake: notifying or flushing
+           ;; here as well would send queued prompts twice and call CALLBACK
+           ;; for a session that is not attached yet.
+           (unless retrying
+             (shepherd--notify session)
+             ;; Prompts typed before the process was ready go out now, in order.
+             (shepherd--flush-queued session)
+             (when callback (funcall callback session))))))
     (error
      (setf (shepherd-session-status session) 'error
            (shepherd-session-last-error session) (error-message-string err)
@@ -1352,7 +1627,7 @@ handling readable."
       (setf (shepherd-block-status activity) "failed"))
     (setf (shepherd-session-status session) 'error
           (shepherd-session-last-error session)
-          (alist-get 'message (alist-get 'error reply))))
+          (shepherd--reply-error reply)))
    (t
     (setf (shepherd-session-status session) 'idle)))
   ;; The turn is over, so a pending stop has been carried out: the agent
@@ -1762,7 +2037,12 @@ produces text for the name or is ignored."
 (defun shepherd--title-send (agent prompt)
   "Create AGENT's session in its own directory and send it PROMPT.
 The private temporary workspace was allocated before the process started
-and is already AGENT's own `cwd'."
+and is already AGENT's own `cwd'.
+
+`mcpServers' stays empty here even when `shepherd-mcp-servers' is set: the
+naming process runs with `--no-tools', which does not cover MCP, so handing
+it servers would give a throwaway summariser working tools and spawn one
+stdio process per title."
   (shepherd--request
    agent "session/new"
    `((cwd . ,(shepherd-session-cwd agent))
@@ -2457,6 +2737,9 @@ native success acknowledgement as well as disappearance from the inventory."
               (error "Session %s is not in omp's current store" session-id))
             (shepherd--request-sync
              worker "session/resume"
+             ;; Empty on purpose: this worker only runs `/session delete',
+             ;; and connecting the user's MCP servers would spawn them for
+             ;; a process that never reads a file or calls a tool.
              `((sessionId . ,session-id) (cwd . ,directory) (mcpServers . []))
              deadline)
             ;; Bootstrap notifications arrive AFTER the resume reply.

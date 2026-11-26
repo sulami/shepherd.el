@@ -478,14 +478,16 @@ duration reads as if it were still working."
 
 (defun shepherd--mode-line-status (session)
   "Return a mode line fragment for SESSION.
-Turn state first, then the option values, so a busy session is obvious at a
-glance and everything else stays visible while working.  The session's name
-is deliberately absent: it is the buffer's name, which `mode-line-format'
-already shows a few columns to the left, and repeating it only costs
-width."
+Turn state and model precede the working-directory leaf, which precedes
+thinking level and cost so lower-priority details truncate first. The
+session's name is deliberately absent: `mode-line-format' already shows
+it as the buffer's name, a few columns to the left."
   (when session
     (list " ["
-          (propertize (shepherd--state session)
+          (propertize (pcase (shepherd--state session)
+                        ("running" (propertize "▶" 'help-echo "Running"))
+                        ("idle" (propertize "○" 'help-echo "Idle"))
+                        (state state))
                       'face (if (shepherd-busy-p session)
                                 'shepherd-busy
                               (shepherd--status-face
@@ -496,9 +498,16 @@ width."
               (concat " " (propertize mode 'face 'font-lock-keyword-face))))
           (when-let* ((model (shepherd-model-label session)))
             (concat " " (propertize model 'face 'font-lock-constant-face)))
+          (when-let* ((cwd (shepherd-session-cwd session)))
+            (unless (string-empty-p cwd)
+              (let ((leaf (shepherd--short-name session)))
+                (concat " " (propertize
+                             (replace-regexp-in-string
+                              "%" "%%" (if (string-empty-p leaf) "/" leaf) t t)
+                             'face 'shadow)))))
           (when-let* ((thinking (shepherd-config-value session "thinking")))
             (unless (member thinking '("off" nil))
-              (concat "/" (propertize thinking 'face 'shadow))))
+              (concat " " (propertize thinking 'face 'shadow))))
           (when-let* ((approval (shepherd-approval-label session)))
             (concat " " (propertize approval 'face 'shepherd-approval)))
           (when-let* ((timer (shepherd--timer-label session)))
@@ -1339,6 +1348,205 @@ not delay the initial display."
     (with-current-buffer buffer
       (when (derived-mode-p 'shepherd-list-mode)
         (shepherd-list--refresh)))))
+
+;;;; MCP servers
+
+(defun shepherd--mcp-pairs-from-string (string)
+  "Return STRING parsed as space-separated KEY=VALUE pairs.
+Used for the env and header prompts: values may contain spaces when quoted,
+which `split-string-and-unquote' handles."
+  (mapcar (lambda (pair)
+            (let ((split (string-match "=" pair)))
+              (unless split
+                (user-error "Expected KEY=VALUE, got %s" pair))
+              (cons (substring pair 0 split) (substring pair (1+ split)))))
+          (split-string-and-unquote string)))
+
+(defun shepherd--mcp-entry-label (server)
+  "Return a one-line description of SERVER for prompts and messages."
+  (let ((type (shepherd--mcp-type server)))
+    (format "%s (%s: %s)"
+            (plist-get server :name) type
+            (if (equal type "stdio")
+                (string-join
+                 (mapcar (lambda (part) (format "%s" part))
+                         (cons (plist-get server :command)
+                               (plist-get server :args)))
+                 " ")
+              (plist-get server :url)))))
+
+(defun shepherd--mcp-restart-current ()
+  "Restart the session in this buffer so it picks up the current server list.
+MCP servers are connected when omp's process is created, so a running
+session keeps the list it started with; restarting is what applies a change.
+
+The callback runs on the failure path too, so it only announces success when
+the handshake actually left the session idle; a failed reconnect has already
+recorded its reason in the session's error."
+  (let* ((session (shepherd--current-session))
+         (count (length (shepherd--mcp-servers-json))))
+    (shepherd-restart session (shepherd-session-approval session)
+                      (lambda (s)
+                        (when (eq (shepherd-session-status s) 'idle)
+                          (message "shepherd (%s): reconnected, %s"
+                                   (shepherd-session-label s)
+                                   (if (zerop count)
+                                       "no MCP servers"
+                                     (format "%d MCP server%s"
+                                             count (if (= 1 count) "" "s")))))))))
+
+;;;###autoload
+(defun shepherd-mcp-add (name type target args env headers)
+  "Declare an MCP server for sessions started from now on.
+NAME identifies it.  Tools arrive named `mcp__<server>_<tool>`, lowercased,
+with a redundant server prefix stripped from the tool name (`probe_ping` on
+server `probe` becomes `mcp__probe_ping`), so the name in `/tools` is not
+always the server's own.  TYPE is \"stdio\" for a local process or
+\"http\"/\"sse\" for a remote endpoint.
+
+For stdio, TARGET is the command and ARGS its arguments; ENV holds
+environment variables as (KEY . VALUE) pairs, where a bare KEY is taken
+from omp's own environment.  For the remote transports, TARGET is the URL,
+ARGS is ignored and HEADERS holds request headers the same way.
+
+The entry is appended to `shepherd-mcp-file', which the next session reads.
+A server already declared in `shepherd-mcp-servers' is refused instead:
+that variable wins, so saving a second copy would do nothing.
+
+Interactively, offer OAuth for a remote server without a configured
+Authorization header or stored token.  The declaration is kept if login
+is skipped or fails; use `shepherd-mcp-authorize' to log in later.
+
+If a server cannot connect, shepherd skips it for that session and keeps
+its declaration."
+  (interactive
+   (let* ((name (string-trim (read-string "Server name: ")))
+          (type (completing-read "Transport: " '("stdio" "http" "sse")
+                                 nil t nil nil "stdio")))
+     (if (equal type "stdio")
+         (list name type
+               (string-trim (read-string "Command: "))
+               (split-string-and-unquote (read-string "Arguments: "))
+               (shepherd--mcp-pairs-from-string
+                (read-string "Environment (KEY=VALUE …): "))
+               nil)
+       (list name type
+             (string-trim (read-string "URL: "))
+             nil
+             nil
+             (shepherd--mcp-pairs-from-string
+              (read-string "Headers (Name=Value …): "))))))
+  (when (string-empty-p name)
+    (user-error "An MCP server needs a name"))
+  (when (cl-find name shepherd-mcp-servers :key (lambda (s) (plist-get s :name))
+                 :test #'equal)
+    (user-error "%s is declared in `shepherd-mcp-servers'; edit that instead"
+                name))
+  (let ((server (append (list :name name :type type)
+                        (if (equal type "stdio")
+                            (list :command target :args args :env env)
+                          (list :url target :headers headers)))))
+    ;; Validate before saving: a malformed entry would otherwise surface as
+    ;; a failed handshake on the next session instead of here.
+    (shepherd--mcp-server-entry server)
+    (setq shepherd--mcp-file-servers
+          (append (cl-remove name shepherd--mcp-file-servers
+                             :key (lambda (s) (plist-get s :name))
+                             :test #'equal)
+                  (list server)))
+    (shepherd--save-mcp-servers)
+    (message "Added MCP server %s to %s" (shepherd--mcp-entry-label server)
+             shepherd-mcp-file)
+    (when (and (called-interactively-p 'any)
+               (member (shepherd--mcp-type server) '("http" "sse"))
+               (not (assoc-string "Authorization" headers t))
+               (not (shepherd-mcp--token target))
+               (y-or-n-p (format "Authorise %s via OAuth now? " name)))
+      (condition-case err
+          (shepherd-mcp-authorize target)
+        (error
+         (user-error "MCP server %s added, but OAuth failed: %s. Run M-x shepherd-mcp-authorize to retry"
+                     name (error-message-string err)))))
+    (when (and (derived-mode-p 'shepherd-mode) shepherd--session
+               (memq (shepherd-session-status shepherd--session) '(idle error))
+               (y-or-n-p "Restart this session to connect it now? "))
+      (shepherd--mcp-restart-current))))
+
+;;;###autoload
+(defun shepherd-mcp-authorize (url)
+  "Authorise shepherd against the OAuth-protected MCP server at URL.
+The browser opens on the server's authorization page and the redirect is
+caught on a loopback listener, so no copy-pasting is involved.  The token is
+stored in `shepherd-mcp-token-file' and sent as the `Authorization' header
+on every session that declares the server.
+
+omp cannot do this over ACP: its `/mcp reauth' refuses to run outside the
+TUI, and it does not apply its own stored MCP credentials to an ACP session,
+which is why the token is shepherd's."
+  (interactive
+   (list (let ((urls (delete-dups
+                      (delq nil (mapcar (lambda (server)
+                                          (unless (equal (or (plist-get server :type)
+                                                             "stdio")
+                                                         "stdio")
+                                            (plist-get server :url)))
+                                        (append shepherd-mcp-servers
+                                                shepherd--mcp-file-servers))))))
+           (unless urls (user-error "No remote MCP servers are declared"))
+           (completing-read "Authorise MCP server: " urls nil t))))
+  (shepherd-mcp-login url)
+  (message "shepherd: %s authorised; restart the session to connect it" url))
+
+;;;###autoload
+(defun shepherd-mcp-forget-token (url)
+  "Delete the stored OAuth token for URL.
+The server stays declared; it simply connects without credentials until it
+is authorised again."
+  (interactive
+   (list (let ((urls (let (found)
+                       (maphash (lambda (url _token) (push url found))
+                                shepherd--mcp-tokens)
+                       found)))
+           (unless urls (user-error "No stored MCP tokens"))
+           (completing-read "Forget MCP token for: " urls nil t))))
+  (unless (shepherd-mcp-forget url)
+    (user-error "No token stored for %s" url))
+  (message "shepherd: forgot the token for %s" url))
+
+;;;###autoload
+(defun shepherd-mcp-remove (name)
+  "Remove the MCP server NAME added with `shepherd-mcp-add'.
+Only `shepherd-mcp-file' is edited; a server declared in
+`shepherd-mcp-servers' has to be removed there.  A token stored for the
+removed server's URL is deleted too, so the token file does not keep live
+credentials for a server the user believes is gone."
+  (interactive
+   (list (let ((names (mapcar (lambda (s) (plist-get s :name))
+                              shepherd--mcp-file-servers)))
+           (unless names
+             (user-error "No servers were added with `shepherd-mcp-add'"))
+           (completing-read "Remove MCP server: " names nil t))))
+  (let* ((removed (cl-remove name shepherd--mcp-file-servers
+                             :key (lambda (s) (plist-get s :name))
+                             :test #'equal))
+         (gone (cl-remove-if-not (lambda (s)
+                                   (equal name (plist-get s :name)))
+                                 shepherd--mcp-file-servers)))
+    (when (equal (length removed) (length shepherd--mcp-file-servers))
+      (user-error "%s is not in %s" name shepherd-mcp-file))
+    (setq shepherd--mcp-file-servers removed)
+    (shepherd--save-mcp-servers)
+    (let ((forgotten nil))
+      (dolist (server gone)
+        (when-let* ((url (plist-get server :url)))
+          (when (shepherd-mcp-forget url)
+            (setq forgotten t))))
+      (message "Removed MCP server %s%s" name
+               (if forgotten " and its stored token" "")))
+    (when (and (derived-mode-p 'shepherd-mode) shepherd--session
+               (memq (shepherd-session-status shepherd--session) '(idle error))
+               (y-or-n-p "Restart this session to drop it now? "))
+      (shepherd--mcp-restart-current))))
 
 ;;;; Options
 

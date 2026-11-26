@@ -1377,6 +1377,525 @@ out of the temp buffer into every markdown buffer in the session."
     (should (eq (shepherd-session-status session) 'idle))
     (should-not (shepherd-session-last-error session))))
 
+(ert-deftest shepherd-mcp-servers-encode-as-acp-arrays ()
+  "Every server field omp iterates is sent as an array, never an object.
+`json-serialize' writes Lisp nil as `{}', and omp answers an object where it
+expects an array with an opaque internal error that fails the whole
+`session/new', so an empty env, args or header list must still be `[]'."
+  (let* ((shepherd-mcp-servers
+          '((:name "fs" :command "npx" :args ("-y" "pkg" "/tmp"))
+            (:name "api" :type "http" :url "https://example.test/mcp"
+             :headers (("Authorization" . "Bearer t")))
+            (:name "legacy" :type "sse" :url "https://example.test/sse")
+            (:name "bare" :command "bin")))
+         (shepherd--mcp-file-servers nil)
+         (json (json-serialize `((mcpServers . ,(shepherd--mcp-servers-json))))))
+    (should (string-match-p "\"mcpServers\":\\[" json))
+    ;; stdio: args pass through and env is present as an empty array.
+    (should (string-match-p
+             "\"name\":\"fs\",\"type\":\"stdio\",\"command\":\"npx\",\"args\":\\[\"-y\",\"pkg\",\"/tmp\"\\],\"env\":\\[\\]"
+             json))
+    ;; http: headers as name/value objects, still an array.
+    (should (string-match-p
+             "\"type\":\"http\",\"url\":\"https://example.test/mcp\",\"headers\":\\[{\"name\":\"Authorization\",\"value\":\"Bearer t\"}\\]"
+             json))
+    ;; sse without headers and stdio without args both get empty arrays.
+    (should (string-match-p "\"name\":\"legacy\",\"type\":\"sse\",\"url\":\"https://example.test/sse\",\"headers\":\\[\\]" json))
+    (should (string-match-p "\"name\":\"bare\",\"type\":\"stdio\",\"command\":\"bin\",\"args\":\\[\\],\"env\":\\[\\]" json))
+    ;; The whole payload must parse back as the array omp expects.
+    (let ((parsed (alist-get 'mcpServers (json-parse-string json :object-type 'alist))))
+      (should (vectorp parsed))
+      (should (= 4 (length parsed)))
+      (should (vectorp (alist-get 'env (aref parsed 0)))))))
+
+(ert-deftest shepherd-mcp-servers-empty-stays-an-array ()
+  "An empty server list is `[]', not the `{}' Lisp nil would serialize to."
+  (let ((shepherd-mcp-servers nil)
+        (shepherd--mcp-file-servers nil))
+    (should (vectorp (shepherd--mcp-servers-json)))
+    (should (equal "{\"cwd\":\"/x\",\"mcpServers\":[]}"
+                   (json-serialize `((cwd . "/x")
+                                     (mcpServers . ,(shepherd--mcp-servers-json))))))))
+
+(ert-deftest shepherd-mcp-servers-sent-on-new-load-and-resume ()
+  "The declared servers reach every request that can create a session."
+  (shepherd-tests--with-recovery-session
+    (let ((shepherd-mcp-servers '((:name "fs" :command "npx" :args ("-y")))))
+      (dolist (phase '(("new" nil "session/new")
+                       ("load" "recovery-session" "session/load")
+                       ("resume" "recovery-session" "session/resume")))
+        (setq messages nil)
+        (shepherd--attach-session session nil (nth 1 phase) (nth 2 phase))
+        (let* ((params (alist-get 'params (car messages)))
+               (servers (alist-get 'mcpServers params)))
+          (should (equal (alist-get 'method (car messages)) (nth 2 phase)))
+          (should (vectorp servers))
+          (should (equal "fs" (alist-get 'name (aref servers 0))))
+          (should (equal "npx" (alist-get 'command (aref servers 0)))))))))
+
+(ert-deftest shepherd-mcp-servers-file-wins-nothing-and-init-wins-collision ()
+  "Servers from the file are sent, and the init file's copy wins a clash."
+  (let* ((directory (make-temp-file "shepherd-mcp-test-" t))
+         (shepherd-mcp-file (expand-file-name "servers.el" directory))
+         (shepherd-mcp-servers '((:name "shared" :command "init-bin")))
+         (shepherd--mcp-file-servers nil))
+    (unwind-protect
+        (progn
+          (setq shepherd--mcp-file-servers
+                '((:name "shared" :command "file-bin")
+                  (:name "extra" :command "extra-bin")))
+          (shepherd--save-mcp-servers)
+          (setq shepherd--mcp-file-servers nil)
+          (shepherd--load-mcp-servers)
+          (should (equal '("shared" "extra")
+                         (mapcar (lambda (s) (plist-get s :name))
+                                 shepherd--mcp-file-servers)))
+          (let ((servers (append (shepherd--mcp-servers-json) nil)))
+            (should (= 2 (length servers)))
+            ;; The init-file copy is the one sent for the clashing name.
+            (should (equal "init-bin" (alist-get 'command (car servers))))
+            (should (equal "extra" (alist-get 'name (cadr servers))))))
+      (delete-directory directory t))))
+
+(ert-deftest shepherd-mcp-add-saves-and-refuses-a-duplicate ()
+  "Adding a server writes the file, and a shadowed name is refused."
+  (let* ((directory (make-temp-file "shepherd-mcp-add-test-" t))
+         (shepherd-mcp-file (expand-file-name "servers.el" directory))
+         (shepherd-mcp-servers nil)
+         (shepherd--mcp-file-servers nil))
+    (unwind-protect
+        (progn
+          (shepherd-mcp-add "fs" "stdio" "npx" '("-y" "pkg")
+                            '(("TOKEN" . "abc")) nil)
+          (should (equal '("fs")
+                         (mapcar (lambda (s) (plist-get s :name))
+                                 shepherd--mcp-file-servers)))
+          (should (equal "npx" (plist-get (car shepherd--mcp-file-servers) :command)))
+          (should (equal '(("TOKEN" . "abc"))
+                         (plist-get (car shepherd--mcp-file-servers) :env)))
+          ;; The saved file is what a fresh Emacs reads back.
+          (setq shepherd--mcp-file-servers nil)
+          (shepherd--load-mcp-servers)
+          (should (equal "fs" (plist-get (car shepherd--mcp-file-servers) :name)))
+          ;; A name already in the defcustom cannot be added again.
+          (let ((shepherd-mcp-servers '((:name "taken" :command "x"))))
+            (should-error (shepherd-mcp-add "taken" "stdio" "y" nil nil nil)
+                          :type 'user-error))
+          ;; Removing takes it back out of both memory and the file.
+          (shepherd-mcp-remove "fs")
+          (should-not shepherd--mcp-file-servers)
+          (shepherd--load-mcp-servers)
+          (should-not shepherd--mcp-file-servers))
+      (delete-directory directory t))))
+
+(ert-deftest shepherd-mcp-add-validates-before-saving ()
+  "A malformed entry is refused at the command, not at the next session."
+  (let* ((directory (make-temp-file "shepherd-mcp-bad-test-" t))
+         (shepherd-mcp-file (expand-file-name "servers.el" directory))
+         (shepherd-mcp-servers nil)
+         (shepherd--mcp-file-servers nil))
+    (unwind-protect
+        (progn
+          (should-error (shepherd-mcp-add "nourl" "http" "" nil nil nil)
+                        :type 'error)
+          (should-error (shepherd-mcp-add "nocmd" "stdio" "" nil nil nil)
+                        :type 'error)
+          (should-not shepherd--mcp-file-servers)
+          (should-not (file-exists-p shepherd-mcp-file)))
+      (delete-directory directory t))))
+
+(ert-deftest shepherd-mcp-session-error-reports-the-server ()
+  "A failed handshake keeps the cause, not just omp's `Internal error'.
+MCP is the common way to fail here, and the server's own message is the
+only part that says which entry is wrong."
+  (shepherd-tests--with-recovery-session
+    (setf (shepherd-session-id session) nil)
+    (shepherd--attach-session session nil nil)
+    (shepherd-tests--reply
+     session (car messages)
+     '((error . ((code . -32603)
+                 (message . "Internal error")
+                 (data . ((details . "notion: HTTP 401: invalid_token")))))))
+    (should (eq (shepherd-session-status session) 'error))
+    (should (equal (shepherd-session-last-error session)
+                   "Internal error: notion: HTTP 401: invalid_token"))))
+
+(ert-deftest shepherd-mcp-entry-accepts-symbol-type-and-string-args-guard ()
+  "A symbol `:type' is the natural spelling, and string `:args' must not
+become one argument per character."
+  ;; Symbol types resolve to the same transports as strings.
+  (should (equal "http"
+                 (alist-get 'type (shepherd--mcp-server-entry
+                                   '(:name "a" :type http :url "https://x/mcp")))))
+  (should (equal "sse"
+                 (alist-get 'type (shepherd--mcp-server-entry
+                                   '(:name "a" :type sse :url "https://x/sse")))))
+  (should (equal "stdio"
+                 (alist-get 'type (shepherd--mcp-server-entry
+                                   '(:name "a" :type stdio :command "bin")))))
+  ;; A string where a list of arguments belongs is refused, not exploded.
+  (should-error (shepherd--mcp-server-entry
+                 '(:name "a" :command "bin" :args "-y pkg"))
+                :type 'error)
+  ;; Nor may a non-string hide inside a list.
+  (should-error (shepherd--mcp-server-entry
+                 '(:name "a" :command "bin" :args ("-y" 5)))
+                :type 'error)
+  ;; A proper list still becomes a JSON array of arguments.
+  (should (equal ["-y" "pkg"]
+                 (alist-get 'args (shepherd--mcp-server-entry
+                                   '(:name "a" :command "bin"
+                                     :args ("-y" "pkg")))))))
+
+(ert-deftest shepherd-mcp-restart-announces-success-only-when-idle ()
+  "The restart callback runs on the failure path too.
+Reporting a reconnect next to a failed handshake would tell the user the
+servers are live when omp never accepted them."
+  (shepherd-tests--with-recovery-session
+    (let ((shepherd-mcp-servers '((:name "dead" :type "http"
+                                    :url "http://127.0.0.1:9/mcp")))
+          (shepherd--session session)
+          (reported nil))
+      (cl-letf (((symbol-function 'message)
+                 (lambda (format-string &rest args)
+                   (when (string-match-p "reconnected" format-string)
+                     (push (apply #'format format-string args) reported)))))
+        ;; A failing handshake: the callback still fires, and must stay quiet.
+        ;; The error is not an MCP one, because an MCP failure is retried
+        ;; without that server and would end up idle.
+        (shepherd--mcp-restart-current)
+        (shepherd-tests--reply session (car messages) '((result . ((protocolVersion . 1)))))
+        (shepherd-tests--reply
+         session (car messages)
+         '((error . ((code . -32603) (message . "Internal error")
+                     (data . ((details . "spawn ENOMEM")))))))
+        (should (eq (shepherd-session-status session) 'error))
+        (should-not reported)
+        ;; A successful handshake does announce it.
+        (shepherd--mcp-restart-current)
+        (shepherd-tests--reply session (car messages) '((result . ((protocolVersion . 1)))))
+        (shepherd-tests--reply session (car messages)
+                               '((result . ((sessionId . "recovery-session")))))
+        (should (eq (shepherd-session-status session) 'idle))
+        (should (= 1 (length reported)))))))
+
+(ert-deftest shepherd-mcp-failing-server-retries-without-it ()
+  "One unreachable server must not cost the whole session.
+`session/resume' fails outright on a server that cannot connect, so without
+the retry a single bad entry makes every approval-mode change and reconnect
+fail, locking the user out of a session they already had.  Only the server
+the error names is dropped: the others still connect."
+  (shepherd-tests--with-recovery-session
+    (let ((shepherd-mcp-servers '((:name "dead" :type "http"
+                                    :url "http://127.0.0.1:9/mcp")
+                                  (:name "fine" :type "http"
+                                   :url "https://example.test/mcp")))
+          (shepherd--mcp-file-servers nil)
+          (callbacks 0)
+          (prompts 0))
+      (cl-letf (((symbol-function 'shepherd--flush-queued)
+                 (lambda (&rest _) (cl-incf prompts))))
+        (setf (shepherd-session-id session) nil)
+        (shepherd--attach-session session (lambda (_s) (cl-incf callbacks)) nil)
+        ;; First attempt carries both servers.
+        (should (equal "session/new" (alist-get 'method (car messages))))
+        (should (= 2 (length (alist-get 'mcpServers (alist-get 'params (car messages))))))
+        (shepherd-tests--reply
+         session (car messages)
+         '((error . ((code . -32603) (message . "Internal error")
+                     (data . ((details . "dead: ECONNREFUSED")))))))
+        ;; It retried with only the failing server removed.
+        (should (equal "session/new" (alist-get 'method (car messages))))
+        (let* ((servers (alist-get 'mcpServers (alist-get 'params (car messages))))
+               (names (mapcar (lambda (s) (alist-get 'name s)) (append servers nil))))
+          (should (vectorp servers))
+          (should (equal '("fine") names)))
+        (should (eq (shepherd-session-status session) 'idle))
+        (should (cl-some (lambda (block)
+                           (and (eq (shepherd-block-kind block) 'notice)
+                                (string-match-p "dead"
+                                                (shepherd-block-text block))))
+                         (shepherd-session-blocks session)))
+        ;; The retry completes the handshake normally, exactly once.
+        (shepherd-tests--reply session (car messages)
+                               '((result . ((sessionId . "fresh-session")))))
+        (should (eq (shepherd-session-status session) 'idle))
+        (should (equal (shepherd-session-id session) "fresh-session"))
+        (should (= 1 callbacks))
+        (should (= 1 prompts))))))
+
+(ert-deftest shepherd-mcp-fallback-drops-each-bad-server-in-turn ()
+  "Two bad servers are both dropped, one retry at a time.
+Dropping everything at once would hide the second entry and lose servers
+that were working."
+  (shepherd-tests--with-recovery-session
+    (let ((shepherd-mcp-servers '((:name "bad1" :type "http" :url "http://127.0.0.1:9/mcp")
+                                  (:name "good" :type "http" :url "https://example.test/mcp")
+                                  (:name "bad2" :type "http" :url "http://127.0.0.1:9/mcp")))
+          (shepherd--mcp-file-servers nil))
+      (setf (shepherd-session-id session) nil)
+      (shepherd--attach-session session nil nil)
+      (shepherd-tests--reply
+       session (car messages)
+       '((error . ((code . -32603) (message . "Internal error")
+                   (data . ((details . "bad1: ECONNREFUSED")))))))
+      (should (equal '("good" "bad2")
+                     (mapcar (lambda (s) (alist-get 'name s))
+                             (append (alist-get 'mcpServers
+                                                (alist-get 'params (car messages)))
+                                     nil))))
+      (shepherd-tests--reply
+       session (car messages)
+       '((error . ((code . -32603) (message . "Internal error")
+                   (data . ((details . "bad2: ECONNREFUSED")))))))
+      (should (equal '("good")
+                     (mapcar (lambda (s) (alist-get 'name s))
+                             (append (alist-get 'mcpServers
+                                                (alist-get 'params (car messages)))
+                                     nil))))
+      (shepherd-tests--reply session (car messages)
+                             '((result . ((sessionId . "survivor")))))
+      (should (eq (shepherd-session-status session) 'idle)))))
+
+(ert-deftest shepherd-mcp-non-mcp-failure-is-not-retried ()
+  "An unrelated handshake failure stays an error.
+Retrying it without a server would hide the real cause and start a session
+that is missing its tools for no reason."
+  (shepherd-tests--with-recovery-session
+    (let ((shepherd-mcp-servers '((:name "fine" :type "http"
+                                   :url "http://127.0.0.1:9/mcp")))
+          (shepherd--mcp-file-servers nil))
+      (setf (shepherd-session-id session) nil)
+      (shepherd--attach-session session nil nil)
+      (shepherd-tests--reply
+       session (car messages)
+       '((error . ((code . -32603) (message . "Internal error")
+                   (data . ((details . "spawn ENOMEM")))))))
+      (should (eq (shepherd-session-status session) 'error))
+      (should (equal (shepherd-session-last-error session)
+                     "Internal error: spawn ENOMEM"))
+      ;; No retry was sent.
+      (should (equal "session/new" (alist-get 'method (car messages))))
+      (should (= 1 (length (alist-get 'mcpServers (alist-get 'params (car messages)))))))))
+
+(ert-deftest shepherd-mcp-oauth-token-reuse-and-refresh ()
+  "A fresh token is reused; an expired one is refreshed, not reused.
+The refresh is what keeps a long-lived session working, and it must persist
+the rotated refresh token: servers that rotate invalidate the old one."
+  (let* ((directory (make-temp-file "shepherd-oauth-test-" t))
+         (shepherd-mcp-token-file (expand-file-name "tokens.el" directory))
+         (shepherd--mcp-tokens (make-hash-table :test #'equal))
+         (url "https://example.test/mcp")
+         (calls nil))
+    (unwind-protect
+        (progn
+          (puthash url (list :access "fresh" :refresh "r1"
+                             :expires (+ (float-time) 3600)
+                             :token-url "https://example.test/token"
+                             :client-id "cid")
+                   shepherd--mcp-tokens)
+          ;; A fresh token must not hit the network at all.
+          (cl-letf (((symbol-function 'shepherd-mcp--http)
+                     (lambda (&rest _) (error "should not refresh"))))
+            (should (equal "fresh" (shepherd-mcp-access-token url))))
+          ;; Expired: refresh, and keep the rotated refresh token.
+          (puthash url (list :access "old" :refresh "r1" :expires 0
+                             :token-url "https://example.test/token"
+                             :client-id "cid")
+                   shepherd--mcp-tokens)
+          (cl-letf (((symbol-function 'shepherd-mcp--http)
+                     (lambda (_url &rest args)
+                       (push args calls)
+                       (list :status 200
+                             :json '((access_token . "new")
+                                     (refresh_token . "r2")
+                                     (expires_in . 3600))))))
+            (should (equal "new" (shepherd-mcp-access-token url))))
+          (should (equal "r2" (plist-get (shepherd-mcp--token url) :refresh)))
+          ;; The refreshed token is on disk, so an Emacs restart reuses it.
+          (setq shepherd--mcp-tokens (make-hash-table :test #'equal))
+          (shepherd-mcp--load-tokens)
+          (should (equal "new" (plist-get (shepherd-mcp--token url) :access)))
+          (should (equal "r2" (plist-get (shepherd-mcp--token url) :refresh))))
+      (delete-directory directory t))))
+
+(ert-deftest shepherd-mcp-oauth-refused-refresh-signals ()
+  "A refused refresh signals, so the caller can ask for a re-login.
+Returning nil silently would start a session with no tools and no reason
+given."
+  (let* ((shepherd--mcp-tokens (make-hash-table :test #'equal))
+         (url "https://example.test/mcp"))
+    (puthash url (list :access "old" :refresh "r1" :expires 0
+                       :token-url "https://example.test/token"
+                       :client-id "cid")
+             shepherd--mcp-tokens)
+    (cl-letf (((symbol-function 'shepherd-mcp--http)
+               (lambda (&rest _)
+                 (list :status 400 :json '((error . "invalid_grant")
+                                           (error_description . "expired"))))))
+      (should-error (shepherd-mcp-access-token url)
+                    :type 'error))))
+
+(ert-deftest shepherd-mcp-oauth-token-file-is-private ()
+  "The token file holds bearer tokens, so it must be owner-only."
+  (let* ((directory (make-temp-file "shepherd-oauth-mode-" t))
+         (shepherd-mcp-token-file (expand-file-name "tokens.el" directory))
+         (shepherd--mcp-tokens (make-hash-table :test #'equal)))
+    (unwind-protect
+        (progn
+          (puthash "https://example.test/mcp"
+                   (list :access "a" :refresh "r" :expires (+ (float-time) 60))
+                   shepherd--mcp-tokens)
+          (shepherd-mcp--save-tokens)
+          (should (equal #o600 (file-modes shepherd-mcp-token-file))))
+      (delete-directory directory t))))
+
+(ert-deftest shepherd-mcp-oauth-header-precedence ()
+  "A declared Authorization header wins; a stored token fills a gap.
+Overriding an explicit header would be surprising, and inventing one for a
+stdio server would leak a token into a local process."
+  (let ((shepherd--mcp-tokens (make-hash-table :test #'equal))
+        (url "https://example.test/mcp"))
+    (puthash url (list :access "tok" :expires (+ (float-time) 3600))
+             shepherd--mcp-tokens)
+    (should (equal '(((name . "authorization") (value . "Bearer mine")))
+                   (append (alist-get 'headers
+                                      (shepherd--mcp-server-entry
+                                       `(:name "a" :type "http" :url ,url
+                                         :headers (("authorization" . "Bearer mine")))))
+                           nil)))
+    (should (equal "Bearer tok"
+                   (shepherd-mcp--authorization-header
+                    `(:name "b" :type "http" :url ,url))))
+    (should-not (shepherd-mcp--authorization-header
+                 '(:name "c" :command "bin")))
+    ;; Through the entry builder, so the header really reaches the payload.
+    (should (equal "Bearer tok"
+                   (alist-get 'value
+                              (aref (alist-get 'headers
+                                               (shepherd--mcp-server-entry
+                                                `(:name "d" :type "http" :url ,url)))
+                                    0))))))
+
+(ert-deftest shepherd-mcp-oauth-callback-query-parsing ()
+  "The redirect's query is read from the first \"?\".
+`url-generic-parse-url' treats a bare path as a host and moves the query
+into the path, which silently produced a wrong code."
+  (should (equal '(("code" . "abc") ("state" . "xyz"))
+                 (sort (shepherd-mcp--query-params "/callback?code=abc&state=xyz")
+                       (lambda (a b) (string< (car a) (car b))))))
+  ;; Percent escapes are decoded, so the code is usable as a form value.
+  (should (equal '(("code" . "a b"))
+                 (shepherd-mcp--query-params "/callback?code=a%20b")))
+  (should-not (shepherd-mcp--query-params "/callback"))
+  ;; The code itself may contain characters a naive split would eat.
+  (should (equal "x+y/z="
+                 (cdr (assoc "code"
+                             (shepherd-mcp--query-params
+                              "/cb?code=x%2By%2Fz%3D&state=2"))))))
+
+(ert-deftest shepherd-mcp-oauth-pkce-challenge-matches-verifier ()
+  "The S256 challenge is the base64url SHA-256 of the verifier.
+A mismatch is rejected by the server, so this is the one piece of PKCE that
+has to be exactly right."
+  (let* ((pair (shepherd-mcp--pkce-pair))
+         (verifier (car pair))
+         (challenge (cdr pair)))
+    (should (stringp verifier))
+    ;; RFC 7636: 43 to 128 characters.  A shorter verifier is rejected by
+    ;; servers that validate the range, which real ones do.
+    (should (<= 43 (length verifier) 128))
+    (should (equal challenge
+                   (shepherd-mcp--base64url
+                    (secure-hash 'sha256 verifier nil nil t))))
+    ;; base64url, not standard base64: no padding, no + or /.
+    (should-not (string-match-p "[+/=]" challenge))
+    ;; Two logins must not reuse the same verifier.
+    (should-not (equal verifier (car (shepherd-mcp--pkce-pair))))))
+
+(ert-deftest shepherd-mcp-forget-removes-token-from-disk ()
+  "Forgetting a token drops it from memory and the file.
+Without this the token file accumulates live credentials for servers the
+user has removed."
+  (let* ((directory (make-temp-file "shepherd-forget-" t))
+         (shepherd-mcp-token-file (expand-file-name "tokens.el" directory))
+         (shepherd--mcp-tokens (make-hash-table :test #'equal))
+         (keep "https://keep.test/mcp")
+         (drop "https://drop.test/mcp"))
+    (unwind-protect
+        (progn
+          (puthash keep (list :access "a" :expires (+ (float-time) 60))
+                   shepherd--mcp-tokens)
+          (puthash drop (list :access "b" :expires (+ (float-time) 60))
+                   shepherd--mcp-tokens)
+          (shepherd-mcp--save-tokens)
+          (should (shepherd-mcp-forget drop))
+          ;; Gone from memory and from what a restart would read back.
+          (should-not (shepherd-mcp--token drop))
+          (setq shepherd--mcp-tokens (make-hash-table :test #'equal))
+          (shepherd-mcp--load-tokens)
+          (should-not (shepherd-mcp--token drop))
+          (should (equal "a" (plist-get (shepherd-mcp--token keep) :access)))
+          ;; Forgetting twice reports nothing to do.
+          (should-not (shepherd-mcp-forget drop))
+          (should-not (shepherd-mcp-forget "https://never.test/mcp")))
+      (delete-directory directory t))))
+
+(ert-deftest shepherd-mcp-remove-drops-the-token-too ()
+  "Removing a declared server also deletes its token."
+  (let* ((directory (make-temp-file "shepherd-rm-" t))
+         (shepherd-mcp-file (expand-file-name "servers.el" directory))
+         (shepherd-mcp-token-file (expand-file-name "tokens.el" directory))
+         (shepherd-mcp-servers nil)
+         (shepherd--mcp-file-servers nil)
+         (shepherd--mcp-tokens (make-hash-table :test #'equal))
+         (url "https://gone.test/mcp"))
+    (unwind-protect
+        (progn
+          (shepherd-mcp-add "gone" "http" url nil nil nil)
+          (puthash url (list :access "a" :expires (+ (float-time) 60))
+                   shepherd--mcp-tokens)
+          (shepherd-mcp--save-tokens)
+          (should (shepherd-mcp--token url))
+          (shepherd-mcp-remove "gone")
+          (should-not shepherd--mcp-file-servers)
+          (should-not (shepherd-mcp--token url))
+          ;; And it is gone from the file a restart would read.
+          (setq shepherd--mcp-tokens (make-hash-table :test #'equal))
+          (shepherd-mcp--load-tokens)
+          (should-not (shepherd-mcp--token url)))
+      (delete-directory directory t))))
+
+(ert-deftest shepherd-mcp-all-servers-skipped-gets-one-summary ()
+  "When every server fails, the transcript says so in one line.
+Per-server notices alone leave the reader to join them up."
+  (shepherd-tests--with-recovery-session
+    (let ((shepherd-mcp-servers '((:name "one" :type "http" :url "http://127.0.0.1:9/mcp")
+                                  (:name "two" :type "http" :url "http://127.0.0.1:9/mcp")))
+          (shepherd--mcp-file-servers nil))
+      (setf (shepherd-session-id session) nil)
+      (shepherd--attach-session session nil nil)
+      (shepherd-tests--reply
+       session (car messages)
+       '((error . ((code . -32603) (message . "Internal error")
+                   (data . ((details . "one: ECONNREFUSED")))))))
+      (shepherd-tests--reply
+       session (car messages)
+       '((error . ((code . -32603) (message . "Internal error")
+                   (data . ((details . "two: ECONNREFUSED")))))))
+      ;; Both were dropped, so the retry sends an empty list.
+      (should (zerop (length (alist-get 'mcpServers (alist-get 'params (car messages))))))
+      (shepherd-tests--reply session (car messages)
+                             '((result . ((sessionId . "bare")))))
+      (should (eq (shepherd-session-status session) 'idle))
+      (let ((notices (mapcar #'shepherd-block-text
+                             (seq-filter (lambda (b) (eq (shepherd-block-kind b) 'notice))
+                                         (shepherd-session-blocks session)))))
+        (should (cl-some (lambda (n) (string-match-p "started without 2 MCP servers" n))
+                         notices))
+        (should (cl-some (lambda (n) (string-match-p "one" n)) notices))
+        (should (cl-some (lambda (n) (string-match-p "two" n)) notices))))))
+
 (ert-deftest shepherd-title-normalizes-model-output ()
   "Quoted, marked-up or multi-line names are cleaned up or refused."
   (should (equal (shepherd--normalize-title "Plain title") "Plain title"))
@@ -2451,6 +2970,88 @@ titled after the scaffolding sentence."
               (shepherd-tests--with-activity session first
                 (should (string-match-p "First-turn checklist" (shepherd-tests--visible-text)))
                 (should-not (string-match-p "Queued-turn checklist" (buffer-string)))))))))))
+
+(ert-deftest shepherd-inbound-turn-refreshes-previous-activity-plan-summary ()
+  "Inbound activation retires live progress without replacing selected history."
+  (shepherd-tests--with-transcript session
+    (set-window-buffer (selected-window) (current-buffer))
+    (let ((main (current-buffer))
+          (first-step "Historical active checklist")
+          (next-step "Next-turn active checklist")
+          request)
+      ;; Only the outbound wire is replaced; inbound ACP delivery stays real.
+      (cl-letf (((symbol-function 'shepherd--send-raw)
+                 (lambda (_session message) (setq request message) t)))
+        (cl-labels ((deliver (update)
+                      (shepherd--process-filter
+                       session
+                       (concat
+                        (json-serialize
+                         `((jsonrpc . "2.0") (method . "session/update")
+                           (params . ((sessionId . ,(shepherd-session-id session))
+                                      (update . ,update)))))
+                        "\n")))
+                    (row-text (summary)
+                      (with-current-buffer main
+                        (buffer-substring-no-properties
+                         (shepherd--view-start summary) (shepherd--view-end summary)))))
+          (shepherd-send-prompt session "First busy turn")
+          (deliver `((sessionUpdate . "plan")
+                     (entries . [((content . ,first-step) (status . "in_progress"))])))
+          (let* ((first (shepherd-session-turn-prompt session))
+                 (summary (shepherd-block-activity first))
+                 (archived (car (shepherd-session-blocks session)))
+                 (archived-text (shepherd-block-text archived)))
+            (should (eq (shepherd-session-status session) 'busy))
+            (should (gethash (alist-get 'id request) (shepherd-session-pending session)))
+            (should (string-match-p (regexp-quote first-step) (row-text summary)))
+            (with-current-buffer main
+              (should (text-property-not-all
+                       (shepherd--view-start summary) (shepherd--view-end summary)
+                       'shepherd-plan-step nil)))
+            (shepherd-tests--with-activity session first
+              (set-window-buffer (selected-window) (current-buffer))
+              (should (string-match-p (regexp-quote first-step) header-line-format))
+              (goto-char (shepherd-tests--block-text-position archived first-step))
+              (let ((selected (selected-window)) (reader (point)))
+                (cl-labels ((assert-retired ()
+                              (should (string-match-p "Complete" (row-text summary)))
+                              (should-not (string-match-p
+                                           (regexp-quote first-step) (row-text summary)))
+                              (with-current-buffer main
+                                (should-not (text-property-not-all
+                                             (shepherd--view-start summary)
+                                             (shepherd--view-end summary)
+                                             'shepherd-plan-step nil)))
+                              (should (string-match-p "Complete" header-line-format))
+                              (dolist (step (list first-step next-step))
+                                (should-not (string-match-p
+                                             (regexp-quote step) header-line-format)))
+                              (should (eq shepherd--activity-turn first))
+                              (should (eq (selected-window) selected))
+                              (should (= (point) reader))
+                              (should (= (window-point selected) reader))
+                              (should (memq archived (shepherd-session-blocks session)))
+                              (should (equal (shepherd-block-text archived) archived-text))
+                              (should (string-match-p
+                                       (regexp-quote first-step) (shepherd-tests--visible-text)))
+                              (should-not (string-match-p
+                                           (regexp-quote next-step) (buffer-string)))))
+                  (deliver '((sessionUpdate . "user_message_chunk")
+                             (content . ((type . "text") (text . "Next inbound turn")))))
+                  (should-not (eq (shepherd-session-turn-prompt session) first))
+                  (should (eq (shepherd-session-status session) 'busy))
+                  (should (gethash (alist-get 'id request) (shepherd-session-pending session)))
+                  (should-not (shepherd-plan-current session))
+                  ;; Inspect the existing row and header before any other update.
+                  (assert-retired)
+                  (deliver `((sessionUpdate . "plan")
+                             (entries . [((content . ,next-step) (status . "in_progress"))])))
+                  (should (string-match-p
+                           (regexp-quote next-step)
+                           (row-text (shepherd-block-activity
+                                      (shepherd-session-turn-prompt session)))))
+                  (assert-retired))))))))))
 
 (ert-deftest shepherd-summary-plan-replacements-preserve-status-and-attention ()
   "Structured plan progress supplements, rather than replaces, activity state."

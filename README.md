@@ -57,6 +57,10 @@ shepherd; Markdown rendering and heading navigation use `markdown-mode`.
   different `--approval-mode`.  omp has no ACP option for it, so this is
   the only way; the conversation is picked up with `session/resume` and
   nothing is replayed.
+- `M-x shepherd-mcp-add` declares an MCP server for sessions started from
+  now on: a stdio command with its arguments and environment, or an
+  http/sse URL with headers.  `M-x shepherd-mcp-remove` takes one back
+  out.  See [MCP servers](#mcp-servers).
 
 Conversation and activity buffers use the session's working directory as
 `default-directory`. Project commands such as `projectile-find-file` therefore
@@ -252,6 +256,9 @@ view, not to the shared blocks.
   checklist; an empty update removes it. A new real prompt or process
   restart/stop/crash clears the live plan, but historical checklists remain
   in their original turns. Queuing a prompt does not clear the running plan.
+  Activating a new real turn immediately removes the previous turn's step
+  from its Activity line and any open activity header, including ACP-supplied
+  prompts. The historical checklist stays in the original turn's trace.
   A plan received before any prompt stays in the conversation; the command
   reports an error without modifying history when no plan is available for
   the latest turn. Prompts, answers, notices and plans cannot be folded with `TAB`.
@@ -343,9 +350,13 @@ Reasoning and prompt colours come from the `shepherd-reasoning`,
 They deliberately do not inherit font-lock faces: themes disagree about
 those, and leuven paints `font-lock-doc-face` green.
 
-The mode line shows turn state, agent mode, model, thinking level, approval
-mode, a live timer and the session's cost.  The session's name is not
-repeated there: it is already the buffer's name, a few columns to the left.
+The mode line shows turn state (`▶` running, `○` idle; other states keep
+their labels), agent mode, model, the session's working-directory leaf,
+thinking level, approval mode, a live timer and the session's cost. Status
+and model precede the directory; thinking level and cost follow it, so
+they truncate sooner in narrow windows. Root directories show `/`.
+The session's name is not repeated there: it is already the buffer's name,
+a few columns to the left. The sessions list keeps word-based states.
 
 The transcript is read-only, so evil's editing commands (`i`, `d`, `o`) do
 nothing there -- `special-mode` maps them to `ignore` -- which is intended:
@@ -472,6 +483,8 @@ without sending a request, so a client cannot approve them.
 (setq shepherd-image-request-timeout 30)                 ; abandon a stalled image download
 (setq shepherd-table-max-width 100)                     ; table cap, also bounded by view width
 (setq shepherd-sessions-root "~/.omp/agent/sessions")   ; where titles and costs are read
+(setq shepherd-mcp-servers nil)                         ; MCP servers sent to every session
+(setq shepherd-mcp-file "~/.emacs.d/shepherd-mcp-servers.el") ; servers added interactively
 (setq shepherd-names-file "~/.emacs.d/shepherd-names.el") ; manual and generated names
 (setq shepherd-finish-sound t)                          ; t, a file, or nil
 (setq shepherd-default-sound "/System/Library/Sounds/Glass.aiff") ; what t means
@@ -510,6 +523,74 @@ one).  Where neither exists it is nil, and nothing is played or reported.
 `shepherd-turn-hook` runs on every turn boundary with the session and its
 buffer current, which is where extra UI belongs.  `shepherd-turn-finished-hook`
 fires once per turn, after the turn settles, including an error reply.
+
+## MCP servers
+
+omp in ACP mode ignores its own `mcp.json`: the ACP client owns the server
+list, and omp says so explicitly.  `~/.omp/agent/mcp.json` therefore has no
+effect on shepherd sessions — `/mcp list` inside one still prints those
+entries, but nothing is connected and no tools appear.  The servers have to
+be named in the `session/new`, `session/load` and `session/resume` requests,
+which is what `shepherd-mcp-servers` and `shepherd-mcp-add` do.
+
+`M-x shepherd-mcp-add` asks for a name and a transport, then for the command
+and arguments plus `KEY=VALUE` environment pairs, or for a URL plus header
+pairs.  It validates the entry and appends it to `shepherd-mcp-file`, so it
+survives Emacs restarting. For an HTTP or SSE server without an
+`Authorization` header or a stored token, Shepherd offers to open the browser
+for OAuth before offering to restart the current session. Declining or
+failing OAuth leaves the server declared. Use `M-x shepherd-mcp-authorize`
+to sign in later or renew access, and `M-x shepherd-mcp-forget-token` to
+clear a stored token without removing the server. OAuth tokens are stored
+separately in `shepherd-mcp-token-file`.
+
+`M-x shepherd-mcp-remove` edits the declaration file. For a declarative
+setup, set the variable instead:
+
+```elisp
+(setq shepherd-mcp-servers
+      '((:name "filesystem" :command "npx"
+         :args ("-y" "@modelcontextprotocol/server-filesystem" "/tmp")
+         :env (("TOKEN" . "abc")))
+        (:name "api" :type "http" :url "https://example.com/mcp"
+         :headers (("Authorization" . "Bearer token")))))
+```
+
+`:type` is `stdio` when omitted, else `http` or `sse`; stdio takes
+`:command`, `:args` and `:env`, the remote transports take `:url` and
+`:headers`.  When both sources name a server, the variable wins.
+
+Environment and header values are sent literally.  omp resolves a bare value
+from its own environment and runs one starting with `!` as a command, so a
+secret need not be written into the variable.
+
+Three behaviours matter in practice, all measured against omp 18.12.4:
+
+- **One bad server does not cost the session.**  A missing binary, an
+  unreachable URL or an expired token makes omp answer `Internal error` with
+  that server's name and message in `data.details`.  Shepherd skips the
+  offending server, retries the handshake, and records a notice with the
+  reason; the remaining servers still connect.  If several are bad, each is
+  dropped in turn, one retry at a time, and a closing notice names them all.
+  The entry stays declared, so fixing it takes effect on the next start.
+- **Servers connect when the process is created.**  A running session keeps
+  the list it started with; restarting it (which changing the approval mode
+  also does) is what applies a change.  `/mcp reload` and `/mcp enable`
+  inside a session do not.
+- **A remote server that is slow to list its tools may never register
+  them.**  Local stdio and local HTTP servers that answer within a few
+  seconds appear on the following turn; a large remote server that takes
+  longer did not enter the tool registry at all in testing.
+
+MCP tools need no rendering support: omp sends them as ordinary ACP tool
+calls, and they are mounted as `xd://mcp__<server>_<tool>` devices like the
+built-in ones.
+
+Approval is omp's, not shepherd's: MCP tools are write-tier, so under
+`always-ask` omp denies them itself with "Tool call denied by user" and never
+sends a `session/request_permission` — a client cannot approve what it is
+not asked about, which is the same limitation `shepherd-approval-mode`
+already describes for file writes.  `write` and `yolo` let them through.
 
 ## How turn state works
 
