@@ -10,8 +10,8 @@
 
 ;;; Commentary:
 
-;; A sound when a turn finishes while the user is looking somewhere else.
-;; Sound only: no banners, no desktop notifications.
+;; A sound and an echo-area message when a turn finishes while the user is
+;; looking somewhere else.  No banners or desktop notifications.
 ;;
 ;; The gate matters more than the sound.  `is-window-active' is window focus
 ;; and says nothing about which buffer is on screen, so a second Emacs frame
@@ -193,6 +193,15 @@ case the answer is already visible and a sound would only be noise."
          (format "Shepherd's finish sound %s does not exist." file)))
        (t (shepherd--play-sound-file file))))))
 
+(defun shepherd-maybe-message-finish (session)
+  "Name SESSION in the echo area when its turn finishes out of sight.
+This uses the same visibility gate as the finish sound, but also announces
+completion when sound is disabled or unavailable."
+  (unless (shepherd-session-visible-p session)
+    (message "Shepherd: %s finished" (shepherd-session-label session))))
+
+;; Hooks are prepended: report sound problems before naming the session.
+(add-hook 'shepherd-turn-finished-hook #'shepherd-maybe-message-finish)
 (add-hook 'shepherd-turn-finished-hook #'shepherd-maybe-play-finish-sound)
 
 (provide 'shepherd-notify)
