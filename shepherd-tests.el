@@ -4,6 +4,7 @@
 (require 'ert)
 (require 'shepherd)
 (require 'markdown-mode)
+(require 'server)
 
 (defvar projectile-project-root-cache)
 (declare-function projectile-project-root "projectile" (&optional dir))
@@ -5064,9 +5065,177 @@ while a reply arrived — movement they did not cause."
     (search-forward "[known.el")
     (should (button-at (1- (point))))))
 
+;;; Editor access through the real child process and a private Emacs socket.
+
+(defmacro shepherd-tests--with-editor-probe (&rest body)
+  "Run BODY with a fake omp executable and isolated real server state."
+  (declare (indent 0) (debug t))
+  `(progn
+     (skip-unless (and (featurep 'make-network-process '(:family local))
+                       (file-executable-p "/bin/sh")
+                       (or (executable-find "emacsclient")
+                           (file-executable-p (expand-file-name "emacsclient" invocation-directory))
+                           (file-executable-p (expand-file-name "bin/emacsclient" invocation-directory)))))
+     ;; Keep the socket path below the platform's Unix socket length limit.
+     (let* ((default-directory (file-name-as-directory (make-temp-file "/tmp/shepherd-ed-" t)))
+            (server-socket-dir (expand-file-name "socket" default-directory))
+            (server-name "editor's socket")
+            (server-use-tcp nil)
+            (server-process nil)
+            (server-clients nil)
+            (server-mode nil)
+            (server-log nil)
+            (new-server-buffer (not (get-buffer server-buffer)))
+            (global-minor-modes (copy-sequence global-minor-modes))
+            (kill-emacs-hook (copy-sequence kill-emacs-hook))
+            (kill-emacs-query-functions (copy-sequence kill-emacs-query-functions))
+            (delete-frame-functions (copy-sequence delete-frame-functions))
+            (suspend-tty-functions (copy-sequence suspend-tty-functions))
+            (process-environment (copy-sequence process-environment))
+            (shepherd-executable (expand-file-name "fake-omp" default-directory))
+            (shepherd-emacs-access t)
+            (shepherd-extra-arguments nil))
+       (unwind-protect
+           (progn
+             (dolist (name '("SHEPHERD_EMACSCLIENT" "SHEPHERD_EMACS_SOCKET"
+                             "SHEPHERD_EMACS_EVAL" "SHEPHERD_EMACS_PID"
+                             "SHEPHERD_TEST_FORM" "SHEPHERD_TEST_PID_OVERRIDE"
+                             "ALTERNATE_EDITOR" "EMACS_SERVER_FILE"))
+               (setenv name nil))
+             (with-temp-file shepherd-executable
+               (insert "#!/bin/sh\nset -e\n"
+                       "printf '%s\\n' \"${SHEPHERD_EMACSCLIENT-unset}\" "
+                       "\"${SHEPHERD_EMACS_SOCKET-unset}\" \"${SHEPHERD_EMACS_EVAL-unset}\" "
+                       "\"${SHEPHERD_EMACS_PID-unset}\" > probe\n"
+                       "if [ -n \"$SHEPHERD_TEST_FORM\" ]; then\n"
+                       "  if [ -n \"$SHEPHERD_TEST_PID_OVERRIDE\" ]; then\n"
+                       "    export SHEPHERD_EMACS_PID=\"$SHEPHERD_TEST_PID_OVERRIDE\"\n"
+                       "  fi\n"
+                       "  exec \"$SHEPHERD_EMACS_EVAL\" \"$SHEPHERD_TEST_FORM\" >> probe\n"
+                       "fi\n"))
+             (set-file-modes shepherd-executable #o700)
+             ,@body)
+         (unwind-protect
+             (when server-process (server-start t t))
+           (when-let* ((new-server-buffer) (buffer (get-buffer server-buffer)))
+             (kill-buffer buffer))
+           (delete-directory default-directory t))))))
+
+(defun shepherd-tests--editor-probe (&optional reject)
+  "Return the spawned command and the probe's environment and eval output.
+Expect a nonzero exit if REJECT is non-nil."
+  (let ((session (shepherd-session--create :cwd default-directory :approval 'yolo))
+        process)
+    (unwind-protect
+        (progn
+          (setq process (shepherd--spawn-process session))
+          ;; The child is waiting for this very Emacs, so drive all processes.
+          (let ((deadline (+ (float-time) 3)))
+            (while (and (process-live-p process) (< (float-time) deadline))
+              (accept-process-output nil 0.01)))
+          (should (eq (process-status process) 'exit))
+          (if reject
+              (should-not (zerop (process-exit-status process)))
+            (should (equal (list (process-exit-status process) (shepherd-session-stderr session))
+                           '(0 ""))))
+          (cons (process-command process)
+                (with-temp-buffer
+                  (insert-file-contents "probe")
+                  (split-string (string-trim-right (buffer-string) "\n") "\n"))))
+      (when (and process (process-live-p process)) (delete-process process))
+      (when (buffer-live-p (shepherd-session-proc-buffer session))
+        (kill-buffer (shepherd-session-proc-buffer session))))))
+
+(ert-deftest shepherd-editor-access-reaches-the-originating-emacs-and-reuses-it ()
+  (shepherd-tests--with-editor-probe
+    (with-temp-buffer
+      (setenv "SHEPHERD_TEST_FORM"
+              (prin1-to-string `(with-current-buffer ,(buffer-name) (buffer-string))))
+      (let* ((prompts '("--system-prompt" "Custom system prompt\nkept verbatim"
+                        "--append-system-prompt" "An explicit appendix"))
+             (shepherd-extra-arguments (copy-sequence prompts))
+             (parent-environment (copy-sequence process-environment))
+             listener)
+        (dolist (contents '("First unsaved contents" "Edited since the first session"))
+          (erase-buffer)
+          (insert contents)
+          (pcase-let* ((`(,command ,client ,socket ,evaluator ,pid ,result)
+                        (shepherd-tests--editor-probe))
+                       (extension-index (cl-position "--extension" command :test #'equal)))
+            (should extension-index)
+            (let ((extension (nth (1+ extension-index) command)))
+              (should (file-name-absolute-p extension))
+              (should (file-readable-p extension)))
+            (should (equal (append (cl-subseq command 0 extension-index)
+                                   (nthcdr (+ extension-index 2) command))
+                           (append (list shepherd-executable "acp" "--approval-mode" "yolo")
+                                   prompts)))
+            (should (equal shepherd-extra-arguments prompts))
+            (should (equal process-environment parent-environment))
+            (should (file-name-absolute-p client))
+            (should (file-name-absolute-p evaluator))
+            (should (equal socket (expand-file-name server-name server-socket-dir)))
+            (should (equal pid (number-to-string (emacs-pid))))
+            (should (equal result (prin1-to-string contents)))
+            (should (and server-process (process-live-p server-process)))
+            (if listener (should (eq listener server-process))
+              (setq listener server-process))))))))
+
+(ert-deftest shepherd-editor-access-rejects-a-mismatched-server-pid ()
+  (shepherd-tests--with-editor-probe
+    (with-temp-buffer
+      (insert "Unsaved contents")
+      (setenv "SHEPHERD_TEST_FORM"
+              (prin1-to-string `(with-current-buffer ,(buffer-name) (insert "Unexpected edit"))))
+      ;; Run the real wrapper against a live server with the wrong expected owner.
+      (setenv "SHEPHERD_TEST_PID_OVERRIDE" (number-to-string (1+ (emacs-pid))))
+      (pcase-let ((`(,_ ,_ ,_ ,_ ,pid . ,_) (shepherd-tests--editor-probe t)))
+        (should (equal pid (number-to-string (emacs-pid))))
+        (should (equal (buffer-string) "Unsaved contents"))))))
+
+(ert-deftest shepherd-editor-access-does-not-use-an-occupied-socket ()
+  (shepherd-tests--with-editor-probe
+    (make-directory server-socket-dir)
+    (let* ((socket (expand-file-name server-name server-socket-dir))
+           clients warnings
+           (occupied (make-network-process
+                      :name "shepherd-foreign-listener" :server t :family 'local
+                      :service socket :noquery t :filter #'ignore :sentinel #'ignore
+                      :log (lambda (_server client _message) (push client clients)))))
+      (unwind-protect
+          (let ((inode (file-attribute-inode-number (file-attributes socket))))
+            (cl-letf (((symbol-function 'display-warning)
+                       (lambda (type message &rest _)
+                         (when (eq type 'shepherd) (push message warnings)))))
+              (should (equal (shepherd-tests--editor-probe)
+                             `((,shepherd-executable "acp" "--approval-mode" "yolo")
+                               "unset" "unset" "unset" "unset"))))
+            (should warnings)
+            (should-not server-process)
+            (should (process-live-p occupied))
+            (should (equal (file-attribute-inode-number (file-attributes socket)) inode)))
+        (delete-process occupied)
+        (dolist (client clients) (delete-process client))))))
+
+(ert-deftest shepherd-editor-access-disabled-modes-do-not-start-a-server ()
+  (shepherd-tests--with-editor-probe
+    (dolist (arguments '(nil ("--no-tools") ("--no-tools=true")
+                         ("--no-extensions") ("--no-extensions=true")
+                         ("--trusted-extension" "/unused/extension.js")
+                         ("--trusted-extension=/unused/extension.js")))
+      (ert-info ((format "Editor access disabled by %S" (or arguments 'shepherd-emacs-access)))
+        (let ((shepherd-emacs-access (not (null arguments)))
+              (shepherd-extra-arguments arguments))
+          (should (equal (shepherd-tests--editor-probe)
+                         `((,shepherd-executable "acp" "--approval-mode" "yolo"
+                            ,@shepherd-extra-arguments) "unset" "unset" "unset" "unset")))
+          (should-not server-process)
+          (should-not (file-exists-p (expand-file-name server-name server-socket-dir))))))))
+
 (ert-deftest shepherd-stderr-filter-retains-short-and-bounded-tails ()
   "The installed stderr filter keeps short chunks and the last 4000 characters."
-  (let* ((session (shepherd-session--create :cwd temporary-file-directory
+  (let* ((shepherd-emacs-access nil)
+         (session (shepherd-session--create :cwd temporary-file-directory
                                             :approval 'yolo))
          (make-process-function (symbol-function 'make-process))
          process stderr)

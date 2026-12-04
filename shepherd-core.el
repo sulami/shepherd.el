@@ -34,6 +34,7 @@
 
 (require 'cl-lib)
 (require 'json)
+(require 'server)
 (require 'shepherd-mcp)
 
 (defgroup shepherd nil
@@ -50,6 +51,19 @@ When nil, search `exec-path' and then the mise install location."
   "Extra command line arguments passed after `acp'.
 Useful for `--profile' or `--model'."
   :type '(repeat string))
+
+(defcustom shepherd-emacs-access t
+  "Let local chats use emacsclient to interact with this Emacs.
+Starting or resuming a chat reuses this editor's Unix socket or starts
+its server.  The agent gets guidance to consult live buffers when useful;
+no buffer contents are sent at startup.  Use this only for trusted chats:
+emacsclient can evaluate arbitrary Lisp with your Emacs permissions.
+
+Nil disables Shepherd's setup on the next start or restart.  It does not
+stop a shared server or sandbox a process running as your user.  Sessions
+with tools or extensions disabled, or restricted to trusted extensions,
+do not get the integration."
+  :type 'boolean)
 
 (defcustom shepherd-mcp-servers nil
   "MCP servers declared to omp for every session this client creates.
@@ -1158,6 +1172,54 @@ and its connection error -- so the message alone says nothing useful."
             (format "%s: %s" message details)
           message)))))
 
+(defconst shepherd--emacs-extension
+  ;; Follow the Lisp source link as well: straight can byte-compile in a
+  ;; build directory while keeping non-Lisp files in the source checkout.
+  (let* ((library (or load-file-name buffer-file-name))
+         (source (expand-file-name "shepherd-core.el" (file-name-directory library))))
+    (expand-file-name "shepherd-emacs.js"
+                      (file-name-directory
+                       (file-truename (if (file-exists-p source) source library)))))
+  "Bundled omp extension that adds editor guidance to the system prompt.")
+
+(defun shepherd--emacs-environment ()
+  "Return child environment entries for this editor, or nil for a plain chat."
+  (when (and shepherd-emacs-access
+             (not (cl-some (lambda (arg)
+                             (string-match-p
+                              "\\`--\\(?:no-tools\\|no-extensions\\|trusted-extension\\)\\(?:=\\|\\'\\)" arg))
+                           shepherd-extra-arguments)))
+    (condition-case err
+        (let ((client (or (and invocation-directory
+                               (locate-file "emacsclient"
+                                            (list invocation-directory
+                                                  (expand-file-name "bin" invocation-directory))
+                                            nil #'shepherd--executable-file-p))
+                          (executable-find "emacsclient")))
+              (evaluator (file-name-with-extension shepherd--emacs-extension "sh")))
+          (unless client (error "Could not find emacsclient"))
+          (unless (file-readable-p shepherd--emacs-extension)
+            (error "Missing omp extension: %s" shepherd--emacs-extension))
+          (unless (shepherd--executable-file-p evaluator)
+            (error "Missing or non-executable editor helper: %s" evaluator))
+          ;; `server-running-p' alone can succeed for *another* Emacs.
+          ;; `server-start' on our own live listener would disconnect clients.
+          (unless (and server-process (process-live-p server-process))
+            (when server-use-tcp (error "Not starting a TCP Emacs server"))
+            (when (server-running-p)
+              (error "Another Emacs owns server %s; choose a different server-name" server-name))
+            (server-start))
+          (unless (and server-process (process-live-p server-process)
+                       (eq (process-contact server-process :family) 'local))
+            (error "This Emacs has no live Unix server socket"))
+          (list (concat "SHEPHERD_EMACSCLIENT=" client)
+                (concat "SHEPHERD_EMACS_EVAL=" evaluator)
+                (format "SHEPHERD_EMACS_PID=%d" (emacs-pid))
+                (concat "SHEPHERD_EMACS_SOCKET=" (process-contact server-process :service))))
+      (error (display-warning 'shepherd
+                              (format "Chat has no editor integration: %s" (error-message-string err)))
+             nil))))
+
 (defun shepherd--spawn-process (session)
   "Create SESSION's omp process and return it.
 The process writes its stdout into a hidden buffer that nobody displays:
@@ -1165,7 +1227,9 @@ the transcript is rendered from the session's blocks, so the two must not
 be the same buffer.  When they were, `quit-window' with
 `kill-buffer-on-exit' killed the transcript, which also killed the session's
 only data and left the struct pointing at a dead buffer."
-  (let ((name (format "shepherd:%s" (shepherd--short-name session))))
+  (let* ((name (format "shepherd:%s" (shepherd--short-name session)))
+         (editor-env (shepherd--emacs-environment))
+         (process-environment (append editor-env process-environment)))
     (setf (shepherd-session-proc-buffer session)
           (generate-new-buffer (format " *%s*" name)))
     (make-process
@@ -1177,6 +1241,7 @@ only data and left the struct pointing at a dead buffer."
      :command (append (list (shepherd-executable) "acp"
                             "--approval-mode"
                             (symbol-name (shepherd-session-approval session)))
+                      (when editor-env (list "--extension" shepherd--emacs-extension))
                       shepherd-extra-arguments)
      :coding 'utf-8-unix
      :noquery t
@@ -2722,7 +2787,8 @@ native success acknowledgement as well as disappearance from the inventory."
                                            :approval 'always-ask)))
     (unwind-protect
         (progn
-          (setf (shepherd-session-process worker) (shepherd--spawn-process worker))
+          (let ((shepherd-emacs-access nil))
+            (setf (shepherd-session-process worker) (shepherd--spawn-process worker)))
           ;; Only preparation is interruptible.  The caller defers quitting
           ;; from the native send through verification and all local cleanup.
           (let ((inhibit-quit nil))
