@@ -1,4 +1,4 @@
-;;; shepherd-notify.el --- Tell the user a turn ended  -*- lexical-binding: t; -*-
+;;; shepherd-notify.el --- Announce finished turns and pending questions  -*- lexical-binding: t; -*-
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;; Copyright (C) 2026 Robin Schroer
@@ -10,8 +10,8 @@
 
 ;;; Commentary:
 
-;; A sound and an echo-area message when a turn finishes while the user is
-;; looking somewhere else.  No banners or desktop notifications.
+;; A sound and an echo-area message when a turn finishes or first needs an
+;; answer while the user is looking elsewhere. No desktop notifications.
 ;;
 ;; The gate matters more than the sound.  `is-window-active' is window focus
 ;; and says nothing about which buffer is on screen, so a second Emacs frame
@@ -31,6 +31,7 @@
 
 (require 'cl-lib)
 (require 'subr-x)
+(require 'warnings)
 (require 'shepherd-core)
 
 (defgroup shepherd nil
@@ -39,7 +40,7 @@
   :prefix "shepherd-")
 
 (defcustom shepherd-finish-sound t
-  "Sound played when a turn finishes out of sight.
+  "Sound for a background session that finishes a turn or needs an answer.
 Either a file name, or t for `shepherd-default-sound'.  Nil disables it."
   :type '(choice (const :tag "No sound" nil)
                  (const :tag "System sound" t)
@@ -200,9 +201,22 @@ completion when sound is disabled or unavailable."
   (unless (shepherd-session-visible-p session)
     (message "Shepherd: %s finished" (shepherd-session-label session))))
 
+(defun shepherd--play-question-sound (session)
+  ;; A missing sound should be logged without popping up a warnings window
+  ;; over the user's work while the agent waits in the background.
+  (let ((warning-suppress-types (cons '(shepherd) warning-suppress-types)))
+    (shepherd-maybe-play-finish-sound session)))
+
+(defun shepherd--message-question-waiting (session)
+  "Name SESSION in the echo area when it needs an answer out of sight."
+  (unless (shepherd-session-visible-p session)
+    (message "Shepherd: %s is waiting for an answer" (shepherd-session-label session))))
+
 ;; Hooks are prepended: report sound problems before naming the session.
 (add-hook 'shepherd-turn-finished-hook #'shepherd-maybe-message-finish)
 (add-hook 'shepherd-turn-finished-hook #'shepherd-maybe-play-finish-sound)
+(add-hook 'shepherd-question-waiting-hook #'shepherd--message-question-waiting)
+(add-hook 'shepherd-question-waiting-hook #'shepherd--play-question-sound)
 
 (provide 'shepherd-notify)
 ;;; shepherd-notify.el ends here

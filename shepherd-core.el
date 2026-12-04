@@ -36,6 +36,7 @@
 (require 'json)
 (require 'server)
 (require 'shepherd-mcp)
+(require 'shepherd-question)
 
 (defgroup shepherd nil
   "Run and observe omp sessions from Emacs."
@@ -157,6 +158,12 @@ reply settles, including error replies.  Use it for notifications and
 anything that must not run on every state change."
   :type 'hook)
 
+(defcustom shepherd-question-waiting-hook nil
+  "Hook run when SESSION goes from no pending questions to waiting for an answer.
+Each function receives the session. Further questions and redraws do not
+run the hook again until all pending questions have been retired."
+  :type 'hook)
+
 (defcustom shepherd-generate-titles t
   "Whether to name a session by asking a small model to summarise its prompt.
 The first prompt only says what was typed; a generated title says what the
@@ -226,7 +233,7 @@ answer per chunk."
   (id 0)
   (kind 'answer
         :documentation "One of `prompt', `activity', `reasoning', `answer',
-`image', `tool', `notice' or `plan'.")
+`image', `tool', `notice', `question' or `plan'.")
   (title nil :documentation "Heading text; the tool name, or the notice's label.")
   (chunks nil :documentation "Fragments received so far, newest first.")
   (text-cache nil)
@@ -275,6 +282,8 @@ the session and left the session pointing at a dead buffer.")
 Disposable: `shepherd-transcript-render' rebuilds it from BLOCKS.")
   (activity-buffer nil :documentation "Disposable view of one turn's execution trace.")
   (permission nil :documentation "Tool title awaiting approval, or nil when no reply is pending.")
+  (questions nil :documentation "Pending (BLOCK TOOL-ID . prepared form fields) entries.
+These agent requests are distinct from our own pending JSON-RPC IDs.")
   (blocks nil :documentation "Transcript blocks, newest first.
 Newest first so streaming appends in constant time and the streaming block
 is `(car blocks)'.")
@@ -342,7 +351,8 @@ growing, so this is what keeps a mid-word reparse out of the view.")
   (turn-prompt nil :documentation "The active real prompt, never a queued prompt echo.")
   (title-resources nil
                    :documentation "Owned resources for a throwaway title agent, or nil.
-Stored here, not on its process, so cleanup survives process completion."))
+Stored here, not on its process, so cleanup survives process completion.")
+  (announced-wait nil :documentation "Block identifying the current announced wait, until no questions remain."))
 
 (defvar shepherd--sessions nil
   "All live sessions, newest last.")
@@ -409,7 +419,7 @@ omp writes one JSON object per line, so partial lines are buffered."
     ;; handler and let agent ids collide with ours; omp starts its own ids at
     ;; 0 while our first request is 1.
     (if (alist-get 'method message)
-        (shepherd--handle-notification session message)
+        (shepherd--handle-notification session message line)
       (when-let* ((id (alist-get 'id message)))
         (shepherd--handle-response session id message)))))
 
@@ -418,10 +428,12 @@ omp writes one JSON object per line, so partial lines are buffered."
   (let ((entry (gethash id (shepherd-session-pending session))))
     (when entry
       (remhash id (shepherd-session-pending session))
+      (when (shepherd--expire-questions session 'request id)
+        (shepherd--notify-question-change session))
       (funcall (cdr entry) message))))
 
-(defun shepherd--handle-notification (session message)
-  "Apply notification or agent request MESSAGE to SESSION."
+(defun shepherd--handle-notification (session message &optional line)
+  "Apply notification or agent request MESSAGE to SESSION.  LINE is its JSON."
   (let* ((method (alist-get 'method message))
          (params (alist-get 'params message)))
     (cond
@@ -429,9 +441,159 @@ omp writes one JSON object per line, so partial lines are buffered."
      ;; so answer the way a headless client must: allow nothing implicitly.
      ((string= method "session/request_permission")
       (shepherd--answer-permission session message))
+     ((string= method "elicitation/create")
+      ;; Preserve schema literals: false, null and {} have distinct meanings
+      ;; in forms, whereas the streaming update handlers use nil for all three.
+      (shepherd--receive-question
+       session (if line
+                   (json-parse-string line :object-type 'alist :false-object :false :null-object :null)
+                 message)))
      ((string= method "session/update")
       (shepherd--apply-update session (alist-get 'update params)))
      (t nil))))
+
+(defun shepherd--active-ask-id (session)
+  "Return the active omp ask tool ID, independently of queued transcript rows."
+  (when-let* ((turn (shepherd-session-turn-prompt session))
+              (activity (shepherd-block-activity turn)))
+    (cl-loop for block in (shepherd-block-children activity)
+             when (and (eq (shepherd-block-kind block) 'tool)
+                       (plist-get (shepherd-block-extra block) :ask)
+                       (not (member (shepherd-block-status block) '("completed" "failed"))))
+             return (plist-get (shepherd-block-extra block) :tool-id))))
+
+(defun shepherd--question-ui-error (session id)
+  "Release the request ID without exposing local UI errors or partial input."
+  (shepherd--send-raw session `((jsonrpc . "2.0") (id . ,id)
+                                (error . ((code . -32603) (message . "Shepherd could not present the form"))))))
+
+(defun shepherd--receive-question (session message)
+  "Record MESSAGE for the reader without opening a window or minibuffer."
+  (let* ((raw (alist-get 'params message))
+         (params (and (listp raw) raw))
+         (id (alist-get 'id message))
+         (session-id (alist-get 'sessionId params))
+         (request-id (alist-get 'requestId params))
+         fields block)
+    (when (or (integerp id) (stringp id))
+      (condition-case err
+          (when (condition-case invalid
+                    (progn
+                      (unless (and (equal (alist-get 'mode params) "form")
+                                   (stringp (alist-get 'message params))
+                                   (if request-id
+                                       (and (not session-id)
+                                            (gethash request-id (shepherd-session-pending session)))
+                                     (and (stringp session-id)
+                                          (or (not (shepherd-session-id session))
+                                              (equal session-id (shepherd-session-id session))))))
+                        (signal 'shepherd-question-unsupported
+                                '("Expected a form for this session or an outstanding request")))
+                      (setq fields (shepherd-question-prepare (alist-get 'requestedSchema params)))
+                      t)
+                  (shepherd-question-unsupported
+                   (shepherd--send-raw session `((jsonrpc . "2.0") (id . ,id)
+                                                 (error . ((code . -32602) (message . ,(error-message-string invalid))))))
+                   nil))
+            (if (and session-id (shepherd-session-cancelling session))
+                (shepherd--send-raw session `((jsonrpc . "2.0") (id . ,id) (result . ((action . "cancel")))))
+              (let* (;; omp 19 sends its ask forms without an explicit tool ID.
+                     (tool (alist-get 'toolCallId params))
+                     (tool-id (and session-id (if (stringp tool) tool (shepherd--active-ask-id session)))))
+                (setq block (shepherd--start-block
+                             session 'question (shepherd-question-preview (alist-get 'message params) fields) message))
+                (setf (shepherd-block-status block) 'pending
+                      (shepherd-block-open block) nil)
+                (push (cons block (cons tool-id fields)) (shepherd-session-questions session))
+                (shepherd-view-block-added session block)
+                (shepherd--notify session))))
+        ((error quit)
+         ;; This is a server request in a process filter. A broken view or
+         ;; display hook must neither strand it nor stop the next ACP frame.
+         (if block
+             (shepherd--finish-question session block 'failed)
+           (shepherd--question-ui-error session id))
+         (message "shepherd: could not present question: %s" (error-message-string err))))
+      (when (and block (eq (shepherd-block-status block) 'pending)
+                 (not (shepherd-session-announced-wait session)))
+        ;; Claim the wait before invoking callbacks. A hook can retire its
+        ;; last question or start a new wait before the next hook runs.
+        (setf (shepherd-session-announced-wait session) block)
+        (condition-case err
+            (run-hook-wrapped 'shepherd-question-waiting-hook
+                              (lambda (fn)
+                                (if (eq block (shepherd-session-announced-wait session))
+                                    (progn (funcall fn session) nil)
+                                  t)))
+          ((error quit)
+           (message "shepherd: could not announce question: %s" (error-message-string err))))))))
+
+(defun shepherd--finish-question (session block status &optional result)
+  "Retire BLOCK with STATUS, replying with RESULT on its connection if given."
+  (when (assq block (shepherd-session-questions session))
+    ;; Remove before sending: filters can re-enter, including while the
+    ;; reader is in a minibuffer. Never reply twice or on a new connection.
+    (setf (shepherd-session-questions session) (assq-delete-all block (shepherd-session-questions session)))
+    (unless (shepherd-session-questions session)
+      (setf (shepherd-session-announced-wait session) nil))
+    (let ((id (alist-get 'id (shepherd-block-extra block))))
+      (setf (shepherd-block-status block)
+            (if (cond ((eq status 'failed) (shepherd--question-ui-error session id))
+                      (result (shepherd--send-raw session `((jsonrpc . "2.0") (id . ,id) (result . ,result))))
+                      (t t))
+                status 'expired)))
+    ;; The request is retired even if its projection cannot be repainted.
+    (condition-case err
+        (shepherd-view-refresh session block)
+      ((error quit)
+       (message "shepherd: could not repaint question: %s" (error-message-string err))))))
+
+(defun shepherd--expire-questions (session &optional scope id)
+  "Retire questions owned by SCOPE and ID; return non-nil if any expired.
+Without SCOPE the connection is gone. Otherwise release the peer's requests."
+  (let (changed)
+    (dolist (entry (shepherd-session-questions session))
+      (let* ((block (car entry))
+             (params (alist-get 'params (shepherd-block-extra block))))
+        (when (pcase scope
+                ('tool (equal id (cadr entry)))
+                ('request (equal id (alist-get 'requestId params)))
+                ('session (alist-get 'sessionId params))
+                ('nil t))
+          (shepherd--finish-question session block 'expired (and scope '((action . "cancel"))))
+          (setq changed t))))
+    changed))
+
+(defun shepherd--notify-question-change (session)
+  "Notify SESSION after retiring a question without interrupting protocol dispatch."
+  (condition-case err
+      (shepherd--notify session)
+    ((error quit)
+     (message "shepherd: could not notify question change: %s" (error-message-string err)))))
+
+(defun shepherd-decline-question (session block)
+  "Decline SESSION's pending question BLOCK without sharing any answers."
+  (shepherd--finish-question session block 'declined '((action . "decline")))
+  (shepherd--notify-question-change session))
+
+(defun shepherd-answer-question (session block)
+  "Read, review and submit answers to SESSION's pending question BLOCK."
+  (let ((entry (or (assq block (shepherd-session-questions session))
+                   (user-error "This question is no longer pending"))))
+    (unwind-protect
+        (let ((result (condition-case nil
+                          `((action . "accept") (content . ,(shepherd-question-read (cddr entry))))
+                        (quit '((action . "cancel"))))))
+          (unless (assq block (shepherd-session-questions session))
+            (user-error "This question is no longer pending"))
+          (shepherd--finish-question session block
+                                     (if (equal (alist-get 'action result) "accept") 'answered 'cancelled)
+                                     result))
+      ;; A completion frontend can signal after reading part of the form.
+      ;; Release the peer, but let Emacs report the actual error to the user.
+      (when (assq block (shepherd-session-questions session))
+        (shepherd--finish-question session block 'failed))
+      (shepherd--notify-question-change session))))
 
 (defun shepherd--answer-permission (session message)
   "Answer the permission request MESSAGE for SESSION.
@@ -601,6 +763,7 @@ and reporting that as a crash would be a lie the user cannot dismiss."
                     (let ((stderr (string-trim (or (shepherd-session-stderr session) ""))))
                       (if (string-empty-p stderr) "" (format ": %s" stderr))))
             (shepherd-session-pending session) (make-hash-table :test #'eq))
+      (shepherd--expire-questions session)
       (shepherd--add-notice session
                             (format "omp exited: %s"
                                     (shepherd-session-last-error session)))
@@ -955,6 +1118,8 @@ replacement.  Status-only updates must leave the previous parts intact."
         (setf (shepherd-block-extra block)
               (list :tool-id tool-id :kind (alist-get 'kind update))
               (shepherd-block-status block) (alist-get 'status update))
+        (when (equal (alist-get 'name update) "ask")
+          (setf (plist-get (shepherd-block-extra block) :ask) t))
         (when (assq 'content update)
           (shepherd--replace-tool-content session block (alist-get 'content update)))
         (when tool-id
@@ -971,7 +1136,12 @@ replacement.  Status-only updates must leave the previous parts intact."
           (when (assq 'content update)
             (shepherd--replace-tool-content session block (alist-get 'content update)))
           (when (assq 'status update)
-            (setf (shepherd-block-status block) (alist-get 'status update)))
+            (let ((status (alist-get 'status update))
+                  (tool-id (alist-get 'toolCallId update)))
+              (setf (shepherd-block-status block) status)
+              (when (and tool-id (member status '("completed" "failed"))
+                         (shepherd--expire-questions session 'tool tool-id))
+                (shepherd--notify-question-change session))))
           (shepherd-view-refresh session block))))
      ((equal kind "plan")
       ;; omp sends this after each todo update, with the full list, and the
@@ -1246,8 +1416,10 @@ only data and left the struct pointing at a dead buffer."
      :coding 'utf-8-unix
      :noquery t
      :connection-type 'pipe
-     :filter (lambda (_proc chunk)
-               (shepherd--process-filter session chunk))
+     :filter (lambda (proc chunk)
+               (when (and (eq proc (shepherd-session-process session))
+                          (not (eq (shepherd-session-status session) 'stopped)))
+                 (shepherd--process-filter session chunk)))
      :sentinel (lambda (proc event)
                  (shepherd--process-sentinel session proc event))
      :stderr (make-pipe-process
@@ -1268,6 +1440,7 @@ without replaying.  METHOD defaults to `session/load'."
       (shepherd--request
        session "initialize"
        `((protocolVersion . ,shepherd--protocol-version)
+         (clientCapabilities . ((elicitation . ((form . ,(make-hash-table))))))
          (clientInfo . ((name . "shepherd")
                         (version . "0.1.0"))))
        (lambda (reply)
@@ -1366,6 +1539,7 @@ and retains any queued prompt; the failed original turn is not retried."
           (shepherd-session-plan session) nil
           (shepherd-session-buffer-fill session) nil
           (shepherd-session-stderr session) "")
+    (shepherd--expire-questions session)
     (when (process-live-p old) (delete-process old))
     (when (buffer-live-p old-buffer) (kill-buffer old-buffer))
     (shepherd--add-notice session (if recovering
@@ -1699,6 +1873,7 @@ handling readable."
   ;; aborts and then resolves this very request.
   (setf (shepherd-session-cancelling session) nil
         (shepherd-session-turn-started session) nil)
+  (shepherd--expire-questions session 'session)
   ;; Nothing more streams into the turn's last block, so it can be
   ;; finalised: fontified as markdown, folded if it is tool output.
   (when-let* ((block (shepherd--close-block session)))
@@ -1757,6 +1932,7 @@ a notice.  No cancel is sent for a turn whose request has already failed."
      session `((jsonrpc . "2.0")
                (method . "session/cancel")
                (params . ((sessionId . ,(shepherd-session-id session))))))
+    (shepherd--expire-questions session 'session)
     (shepherd--notify session)))
 
 (defun shepherd-stop (session)
@@ -1778,6 +1954,7 @@ is still open keeps showing the conversation that happened."
         (shepherd-session-permission session) nil
         (shepherd-session-plan session) nil
         (shepherd-session-turn-started session) nil)
+  (shepherd--expire-questions session)
   (when-let* ((process (shepherd-session-process session)))
     (when (process-live-p process)
       (delete-process process)))

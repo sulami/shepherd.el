@@ -256,7 +256,8 @@ The transcript is read-only; type a prompt with \\[shepherd-send].  Output
 streams in while the agent works, and the mode line shows whether the
 session is idle or mid-turn.
 
-The conversation shows prompts, answers and a compact activity summary.
+The conversation shows prompts, answers, questions and a compact activity
+summary.  Press RET on a pending question to answer in the minibuffer.
 \\[shepherd-show-activity] opens the selected turn's execution trace in a
 separate buffer.  Thinking, tools and turn-owned plans stay out of the
 conversation; a plan received before any prompt appears here instead."
@@ -1038,6 +1039,7 @@ also run inside process filters."
    ;; this a stop would look like nothing happened for however long the
    ;; abort takes.
    ((shepherd-session-cancelling session) "stopping")
+   ((shepherd-session-questions session) "needs input")
    ((shepherd-busy-p session) "running")
    (t (pcase (shepherd-session-status session)
         ('starting "starting")

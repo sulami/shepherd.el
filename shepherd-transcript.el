@@ -674,7 +674,7 @@ does not makes the transcript's height unpredictable."
                         (and (eq (shepherd-block-kind block) 'image)
                              (shepherd-block-parent block)))))
          (and (not (shepherd-block-parent block))
-              (memq (shepherd-block-kind block) '(prompt activity answer image notice plan))))))
+              (memq (shepherd-block-kind block) '(prompt activity answer image notice plan question))))))
 
 (defun shepherd--view-blocks (session)
   "Return this view's blocks in reading order, including queued echoes last."
@@ -718,6 +718,7 @@ does not makes the transcript's height unpredictable."
          (status (cond
                   (pending (format "Approval needed: %s" (or (shepherd--preview pending) "a tool")))
                   ((and active (shepherd-session-cancelling session)) "Stopping")
+                  ((and active (shepherd-session-questions session)) "Waiting for input")
                   ((equal (shepherd-block-status activity) "failed") "Failed")
                   ((and active (eq (shepherd-session-status session) 'busy))
                    (pcase (and latest (shepherd-block-kind latest))
@@ -882,6 +883,47 @@ reported snapshots.  Sparse link bindings leave TAB and motion alone."
                           'front-sticky nil 'rear-nonsticky t)
         (setq position next)))))
 
+(defun shepherd--activate-question (button)
+  "Run BUTTON's question action if its question is still pending."
+  (let ((block (button-get button 'shepherd-block)))
+    (when (and block (eq (shepherd-block-status block) 'pending))
+      (funcall (button-get button 'shepherd-question-action)
+               (button-get button 'shepherd-session) block))))
+
+(defun shepherd--buttonize-question (session block start end action)
+  "Make the text from START to END run ACTION on SESSION's question BLOCK."
+  (make-text-button start end 'type 'shepherd-link
+                    'action #'shepherd--activate-question
+                    'keymap shepherd-link-map 'mouse-face 'highlight 'follow-link t
+                    'help-echo nil 'shepherd-question-action action
+                    'shepherd-session session 'shepherd-block block
+                    'front-sticky nil 'rear-nonsticky t))
+
+(defun shepherd--insert-question (session block)
+  "Insert SESSION's question BLOCK and return the position after its row."
+  (let ((start (point))
+        (status (shepherd-block-status block)))
+    (insert (propertize "omp asks: " 'face 'shepherd-heading) (shepherd-block-title block) "\n  ")
+    (if (eq status 'pending)
+        (progn
+          ;; Options are ordinary text: inspecting or copying one does not
+          ;; activate the picker or imply that that particular option was chosen.
+          (shepherd--buttonize-question session block start
+                                        (save-excursion (goto-char start) (line-end-position))
+                                        #'shepherd-answer-question)
+          (let ((decline-start (point)))
+            (insert (propertize "[Decline]" 'face 'link))
+            (shepherd--buttonize-question session block decline-start (point)
+                                          #'shepherd-decline-question))
+          (insert "  ")
+          (let ((answer-start (point)))
+            (insert (propertize "[RET to answer]" 'face 'link) "\n")
+            ;; A reader following output lands on the final newline.
+            (shepherd--buttonize-question session block answer-start (point)
+                                          #'shepherd-answer-question)))
+      (insert (propertize (format "[%s]" status) 'face 'shadow) "\n")))
+  (point))
+
 
 (defun shepherd--render-block (session block &optional buffer)
   "Render BLOCK in BUFFER's projection of SESSION, replacing its old region.
@@ -945,6 +987,8 @@ View callbacks choose the buffers; this primitive never dispatches itself."
                            (let ((heading-start (point)))
                              (setq body-start (shepherd--insert-heading text))
                              (shepherd--buttonize-activity-heading session block heading-start (1- body-start))))
+                          ('question
+                           (setq body-start (shepherd--insert-question session block)))
                           ('notice
                            (setq body-start (point))
                            (insert (propertize (concat "— " (string-trim text) " —\n") 'face 'shepherd-notice)))
