@@ -2408,12 +2408,7 @@ Per-server notices alone leave the reader to join them up."
             (shepherd--set-folded session block nil)))))))
 
 (ert-deftest shepherd-prompt-rows-keep-the-rail-out-of-its-own-cell ()
-  "A prompt row inks the rail and tints the gap, on every visual line.
-The rail's face must not paint a background of its own: that fills the
-whole character cell and hides the glyph, which is what turns the row
-into a solid square.  The gap therefore belongs to `shepherd-prompt', and
-`wrap-prefix' has to span the row, because the display engine reads it
-where each continuation line starts rather than from the rail alone."
+  "The rail and gap keep their separate faces on wrapped prompt lines."
   (should-not (cl-some (lambda (clause) (plist-member (cdr clause) :background))
                        (get 'shepherd-prompt-edge 'face-defface-spec)))
   (with-temp-buffer

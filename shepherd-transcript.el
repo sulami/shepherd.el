@@ -57,10 +57,6 @@
 
 ;;;; Faces
 
-;; These deliberately do not inherit font-lock faces.  Themes disagree wildly
-;; about them -- leuven paints font-lock-doc-face green -- so the transcript
-;; defines its own, and reasoning stays a quiet grey under any theme.
-
 (defface shepherd-reasoning
   '((((class color) (background light)) :foreground "gray45")
     (((class color) (background dark)) :foreground "gray60")
@@ -69,27 +65,13 @@
   :group 'shepherd)
 
 (defface shepherd-prompt
-  '((((class color) (background light))
-     :foreground "gray15" :background "#eef4fb" :extend t :weight bold)
-    (((class color) (background dark))
-     :foreground "gray95" :background "#2b3a4a" :extend t :weight bold)
-    (t :inherit bold :extend t))
-  "Face for a prompt the user sent.
-Extends to the window edge so the row reads as a block rather than as a
-line of especially dark text."
+  '((t :inherit markdown-header-face-3))
+  "Face for prompt text, styled like a level-three Markdown heading."
   :group 'shepherd)
 
 (defface shepherd-prompt-edge
-  '((((class color) (background light))
-     :foreground "#3d7bbf" :inherit shepherd-prompt)
-    (((class color) (background dark))
-     :foreground "#6ea8e0" :inherit shepherd-prompt)
-    (t :inherit shepherd-prompt))
-  "Face for the rail down the left edge of a prompt row.
-It inherits `shepherd-prompt' so the rail sits on the prompt's tint rather
-than on a background of its own: a background here fills the whole
-character cell, which hides the glyph and turns the row into a solid
-square.  Only the glyph is inked."
+  '((t :inherit markdown-header-delimiter-face))
+  "Face for the rail beside a prompt, styled like a Markdown heading marker."
   :group 'shepherd)
 
 (defface shepherd-tool
@@ -128,9 +110,7 @@ Long enough that a burst of chunks is parsed once, short enough that the
 answer looks rendered while it is still being read.")
 
 (defconst shepherd-transcript-prompt-indent 2
-  "Cells of tinted space between a prompt's rail and its text.
-The gap is drawn from the prompt's own background rather than from the
-rail's cell, which is what keeps the glyph visible.")
+  "Spaces between a prompt's rail and its text.")
 
 (defconst shepherd-transcript-prompt-rail "▏"
   "Glyph down the left edge of a prompt row.
@@ -1020,9 +1000,7 @@ View callbacks choose the buffers; this primitive never dispatches itself."
 
 (defun shepherd--insert-prompt (text &optional queued)
   "Insert TEXT as a prompt row, marked as QUEUED when it has not been sent.
-The rail and the gap after it are repeated on every visual line by
-`wrap-prefix', and the gap is drawn in the prompt's own face so that the
-rail's cell keeps its glyph rather than a background of its own."
+The rail and its gap repeat on wrapped lines via `wrap-prefix'."
   (let* ((start (point))
          (gap (make-string shepherd-transcript-prompt-indent ?\s))
          (rail (concat (propertize shepherd-transcript-prompt-rail
