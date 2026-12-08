@@ -417,9 +417,10 @@ and the title: an unrelated text property can also end in `__other'."
                   (shepherd-question--field-choices parent) (append choices (list (cons label :other)))))
           t)))))
 
-(defun shepherd-question-prepare (schema)
+(defun shepherd-question-prepare (schema &optional merge-omp-other)
   "Prepare SCHEMA's fields for `shepherd-question-read' without prompting.
 SCHEMA uses `json-parse-string' alists with symbol keys and vector arrays.
+With MERGE-OMP-OTHER, fold omp's generated custom-text properties into choices.
 Signal `shepherd-question-unsupported' if SCHEMA is not supported."
   (shepherd-question--check-keys schema '(type properties required))
   (let ((properties (alist-get 'properties schema))
@@ -435,14 +436,17 @@ Signal `shepherd-question-unsupported' if SCHEMA is not supported."
                                                     :key (lambda (entry) (symbol-name (car entry))))))
                                     required))))
       (shepherd-question--unsupported "Expected an ACP form object with named fields"))
-    (let ((index (make-hash-table :test #'equal)) fields)
+    (let ((index (when merge-omp-other (make-hash-table :test #'equal))) fields)
       (dolist (property properties)
         (let* ((key (car property))
                (name (symbol-name key))
                (field (shepherd-question--prepare-field key (cdr property) (cl-find name required :test #'equal))))
-          (puthash name (cons field (cdr property)) index)
+          (when index (puthash name (cons field (cdr property)) index))
           (push field fields)))
-      (cl-delete-if (lambda (field) (shepherd-question--attach-other field index)) (nreverse fields)))))
+      (setq fields (nreverse fields))
+      (if index
+          (cl-delete-if (lambda (field) (shepherd-question--attach-other field index)) fields)
+        fields))))
 
 (defun shepherd-question-preview (message fields)
   "Describe MESSAGE and its offered FIELDS without reading or including answers.

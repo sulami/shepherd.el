@@ -480,6 +480,7 @@ ACP frames messages by newline, so partial lines are buffered."
          (id (alist-get 'id message))
          (session-id (alist-get 'sessionId params))
          (request-id (alist-get 'requestId params))
+         (omp (not (shepherd-session-agent-command session)))
          fields block)
     (when (or (integerp id) (stringp id))
       (condition-case err
@@ -495,7 +496,7 @@ ACP frames messages by newline, so partial lines are buffered."
                                               (equal session-id (shepherd-session-id session))))))
                         (signal 'shepherd-question-unsupported
                                 '("Expected a form for this session or an outstanding request")))
-                      (setq fields (shepherd-question-prepare (alist-get 'requestedSchema params)))
+                      (setq fields (shepherd-question-prepare (alist-get 'requestedSchema params) omp))
                       t)
                   (shepherd-question-unsupported
                    (shepherd--send-raw session `((jsonrpc . "2.0") (id . ,id)
@@ -503,9 +504,11 @@ ACP frames messages by newline, so partial lines are buffered."
                    nil))
             (if (and session-id (shepherd-session-cancelling session))
                 (shepherd--send-raw session `((jsonrpc . "2.0") (id . ,id) (result . ((action . "cancel")))))
-              (let* (;; omp 19 sends its ask forms without an explicit tool ID.
-                     (tool (alist-get 'toolCallId params))
-                     (tool-id (and session-id (if (stringp tool) tool (shepherd--active-ask-id session)))))
+              (let* ((tool (alist-get 'toolCallId params))
+                     (tool-id (and session-id
+                                   (cond ((stringp tool) tool)
+                                         ;; omp 19 omits the tool ID for ask forms.
+                                         (omp (shepherd--active-ask-id session))))))
                 (setq block (shepherd--start-block
                              session 'question (shepherd-question-preview (alist-get 'message params) fields) message))
                 (setf (shepherd-block-status block) 'pending
@@ -1002,14 +1005,15 @@ Images close the preceding text stream and cannot absorb subsequent text."
 Tool output is unbounded on the wire: one `find /` or a failing build can
 carry megabytes, and the transcript is a log, not a viewer.")
 
-(defun shepherd--tool-display (blocks &optional directory)
-  "Return (TEXT DIFFS CONTENTS) for tool content BLOCKS at DIRECTORY.
-CONTENTS retains strings and images in wire order.  Command echoes and
-duplicate text results collapse, but image boundaries keep distinct text
-on either side.  Only text consumes `shepherd-tool-output-limit'; images
-are never lost to truncation.  TEXT is the bounded textual preview."
-  (let (parts diffs seen contents
-              (total-length 0) have-text)
+(defun shepherd--tool-display (session blocks)
+  "Return (TEXT DIFFS CONTENTS) for SESSION's tool content BLOCKS.
+CONTENTS retains strings and images in wire order.  For built-in omp,
+drop a leading command echo and trim and deduplicate text between images.
+Only text consumes `shepherd-tool-output-limit'; images are never lost
+to truncation.  TEXT is the bounded textual preview."
+  (let ((directory (shepherd-session-cwd session))
+        (compact (not (shepherd-session-agent-command session)))
+        (total-length 0) parts diffs seen contents have-text)
     (dolist (block (append blocks nil))
       (pcase (alist-get 'type block)
         ("content"
@@ -1023,15 +1027,15 @@ are never lost to truncation.  TEXT is the bounded textual preview."
                diffs))))
     (setq parts (nreverse parts))
     ;; An execute call echoes its command, but an edit's first part is output.
-    (when (and (cdr parts) (stringp (car parts))
+    (when (and compact (cdr parts) (stringp (car parts))
                (string-prefix-p "$ " (car parts)))
       (setq parts (cdr parts)))
     (dolist (part parts)
       (if (shepherd-image-p part)
           (progn (push part contents) (setq seen nil))
-        (let ((text (string-trim part)))
-          (unless (or (string-empty-p text) (member text seen))
-            (push text seen)
+        (let ((text (if compact (string-trim part) part)))
+          (unless (and compact (or (string-empty-p text) (member text seen)))
+            (when compact (push text seen))
             (push text contents)
             (cl-incf total-length (+ (length text) (if have-text 1 0)))
             (setq have-text t)))))
@@ -1075,8 +1079,7 @@ are never lost to truncation.  TEXT is the bounded textual preview."
   "Replace BLOCK's tool CONTENT, recording its diffs in SESSION.
 Call only when the update explicitly contains content, including an empty
 replacement.  Status-only updates must leave the previous parts intact."
-  (pcase-let* ((`(,text ,diffs ,contents)
-                (shepherd--tool-display content (shepherd-session-cwd session))))
+  (pcase-let* ((`(,text ,diffs ,contents) (shepherd--tool-display session content)))
     (dolist (diff diffs)
       (when (plist-get diff :path)
         (shepherd--record-tool-path session block (plist-get diff :path))
@@ -1134,7 +1137,8 @@ replacement.  Status-only updates must leave the previous parts intact."
         (setf (shepherd-block-extra block)
               (list :tool-id tool-id :kind (alist-get 'kind update))
               (shepherd-block-status block) (alist-get 'status update))
-        (when (equal (alist-get 'name update) "ask")
+        (when (and (not (shepherd-session-agent-command session))
+                   (equal (alist-get 'name update) "ask"))
           (setf (plist-get (shepherd-block-extra block) :ask) t))
         (when (assq 'content update)
           (shepherd--replace-tool-content session block (alist-get 'content update)))
@@ -2023,10 +2027,11 @@ handling readable."
                 (activity (shepherd-block-activity prompt)))
       (setf (shepherd-block-status activity) "failed"))
     (let ((reason (shepherd--reply-error reply)))
-      ;; A failed turn (for example a rate limit) doesn't detach an ACP
-      ;; session.  Minimal agents cannot resume it on another connection.
+      ;; A rejected prompt doesn't detach an ACP session. For an auth
+      ;; error, only use reconnect recovery if the agent can resume.
       (if (and (shepherd-session-agent-command session)
-               (not (eql (alist-get 'code (alist-get 'error reply)) -32000)))
+               (not (and (eql (alist-get 'code (alist-get 'error reply)) -32000)
+                         (shepherd--supports-resume-p session))))
           (progn
             (setf (shepherd-session-status session) 'idle)
             (shepherd--add-notice session (concat "Turn failed: " reason))

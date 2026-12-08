@@ -1253,6 +1253,38 @@ out of the temp buffer into every markdown buffer in the session."
                    '("session/prompt" "session/prompt")))
     (should (equal (alist-get 'sessionId (alist-get 'params (car messages))) "existing"))))
 
+(ert-deftest shepherd-acp-login-after-prompt-rejection-without-resume ()
+  (shepherd-tests--with-acp-agent
+    (setf (shepherd-session-id session) "open" (shepherd-session-status session) 'idle
+          (shepherd-session-agent-capabilities session) '((loadSession . t)))
+    (shepherd-send-prompt session "Before login")
+    (shepherd-tests--reply session (car messages)
+                           '((error . ((code . -32000) (message . "Sign in from a terminal")))))
+    (should (cl-find-if (lambda (b) (string-match-p "Sign in from a terminal" (shepherd-block-text b)))
+                        (shepherd-session-blocks session)))
+    (shepherd-send-prompt session "After login")
+    (should (equal (mapcar (lambda (m) (alist-get 'method m)) messages)
+                   '("session/prompt" "session/prompt")))
+    (should (equal (alist-get 'sessionId (alist-get 'params (car messages))) "open"))))
+
+(ert-deftest shepherd-acp-login-after-prompt-rejection-with-resume ()
+  (shepherd-tests--with-acp-agent
+    (let ((capabilities '((sessionCapabilities . ((resume . nil))))))
+      (setf (shepherd-session-id session) "open" (shepherd-session-status session) 'idle
+            (shepherd-session-agent-capabilities session) capabilities)
+      (shepherd-send-prompt session "Before login")
+      (shepherd-tests--reply session (car messages)
+                             '((error . ((code . -32000) (message . "Sign in from a terminal")))))
+      (cl-letf (((symbol-function 'shepherd--spawn-process) #'ignore))
+        (shepherd-send-prompt session "After login"))
+      (shepherd-tests--reply session (car messages)
+                             `((result . ((protocolVersion . 1) (agentCapabilities . ,capabilities)))))
+      (should (equal (alist-get 'sessionId (alist-get 'params (car messages))) "open"))
+      (shepherd-tests--reply session (car messages) '((result . nil)))
+      (should (equal (mapcar (lambda (m) (alist-get 'method m)) (reverse messages))
+                     '("session/prompt" "initialize" "session/resume" "session/prompt")))
+      (should (equal (alist-get 'text (aref (alist-get 'prompt (alist-get 'params (car messages))) 0))
+                     "After login")))))
 
 (ert-deftest shepherd-acp-incompatible-version-does-not-create-session ()
   (shepherd-tests--with-acp-agent
@@ -4782,6 +4814,124 @@ titled after the scaffolding sentence."
           (should-not (string-match-p (regexp-quote shepherd-tests--png) (buffer-string)))
           (should (eq (shepherd-block-extra (nth 1 blocks)) image)))))))
 
+(ert-deftest shepherd-tool-text-updates-respect-session-agent ()
+  "Only built-in omp previews elide command echoes and collapse text."
+  ;; A custom command can name the omp executable without opting into the
+  ;; integration, and changing the global setting cannot change either session.
+  (dolist (command '(nil ("omp" "acp")))
+    (let ((shepherd-agent-command (unless command '("other-agent" "acp")))
+          (session (shepherd-session--create :cwd temporary-file-directory
+                                             :agent-command command)))
+      (shepherd--apply-update
+       session '((sessionUpdate . "tool_call") (toolCallId . "text-tool")
+                 (kind . "execute") (title . "Text output")
+                 (content . [((type . "content")
+                              (content . ((type . "text") (text . "$ result"))))
+                             ((type . "content")
+                              (content . ((type . "text") (text . "  repeat\t"))))
+                             ((type . "content")
+                              (content . ((type . "text") (text . "  repeat\t"))))
+                             ((type . "content")
+                              (content . ((type . "text") (text . " \t"))))
+                             ((type . "content")
+                              (content . ((type . "text") (text . "end  "))))])))
+      (let ((tool (shepherd--tool-block session "text-tool")))
+        (should (equal (shepherd-block-text tool)
+                       (if command "$ result\n  repeat\t\n  repeat\t\n \t\nend  "
+                         "repeat\nend")))
+        (shepherd--apply-update
+         session '((sessionUpdate . "tool_call_update") (toolCallId . "text-tool")
+                   (content . [((type . "content")
+                                (content . ((type . "text") (text . "$ replacement"))))
+                               ((type . "content")
+                                (content . ((type . "text") (text . "  updated\n"))))])))
+        (should (equal (shepherd-block-text tool)
+                       (if command "$ replacement\n  updated\n" "updated")))))))
+
+(ert-deftest shepherd-custom-tool-text-limit-keeps-later-images-and-diffs ()
+  "Literal whitespace counts toward the text cap but not against other content."
+  (let ((session (shepherd-session--create :cwd temporary-file-directory
+                                           :agent-command '("other-agent" "acp")))
+        (output (make-string shepherd-tool-output-limit ?x)))
+    (shepherd--apply-update
+     session `((sessionUpdate . "tool_call") (toolCallId . "mixed-tool")
+               (content . [((type . "content")
+                            (content . ((type . "text") (text . " \t"))))
+                           ((type . "content")
+                            (content . ((type . "text") (text . ,output))))
+                           ((type . "content")
+                            (content . ((type . "image") (mimeType . "image/png")
+                                        (data . ,shepherd-tests--png))))
+                           ((type . "content")
+                            (content . ((type . "text") (text . "after"))))
+                           ((type . "diff") (path . "changed.txt")
+                            (oldText . "before\n") (newText . "after\n"))])))
+    (let* ((tool (shepherd--tool-block session "mixed-tool"))
+           (clipped (concat (substring output 0 (- shepherd-tool-output-limit 3))
+                            "\n… 9 more characters")))
+      (should (equal (shepherd-block-text tool) (concat " \t\n" clipped)))
+      (pcase-let ((`(,whitespace ,text ,image) (shepherd-block-contents tool)))
+        (should (equal whitespace " \t"))
+        (should (equal text clipped))
+        (should (equal (shepherd-image-data image)
+                       (base64-decode-string shepherd-tests--png))))
+      (should (equal (plist-get (shepherd-block-extra tool) :diffs)
+                     '((:path "changed.txt" :old "before\n" :new "after\n")))))))
+
+(ert-deftest shepherd-custom-whitespace-only-tool-output-can-be-expanded ()
+  "A whitespace-only custom tool body folds but expands verbatim."
+  (shepherd-tests--with-transcript session
+    (setf (shepherd-session-agent-command session) '("other-agent" "acp"))
+    (let ((prompt (shepherd--start-prompt-block session "Inspect whitespace"))
+          (output " \t\n  \n"))
+      (shepherd--apply-update
+       session `((sessionUpdate . "tool_call") (toolCallId . "whitespace-tool")
+                 (title . "Whitespace output") (status . "completed")
+                 (content . [((type . "content")
+                              (content . ((type . "text") (text . ,output))))])))
+      (shepherd-view-block-finished session (shepherd--close-block session))
+      (shepherd-tests--with-activity session prompt
+        (let ((tool (shepherd--tool-block session "whitespace-tool")))
+          (should (invisible-p (shepherd--view-body-start tool)))
+          (goto-char (1- (shepherd--view-body-start tool)))
+          (beginning-of-line)
+          (should (looking-at-p "▸ "))
+          (shepherd-toggle-fold)
+          (should-not (invisible-p (shepherd--view-body-start tool)))
+          (should (equal (buffer-substring-no-properties
+                          (shepherd--view-body-start tool) (shepherd--view-end tool))
+                         output)))))))
+
+(ert-deftest shepherd-custom-tool-images-do-not-collapse-text-separators ()
+  "Images start on their own lines without collapsing adjacent text parts."
+  (shepherd-tests--with-transcript session
+    (setf (shepherd-session-agent-command session) '("other-agent" "acp"))
+    (let ((prompt (shepherd--start-prompt-block session "Inspect mixed output")))
+      (shepherd--apply-update
+       session `((sessionUpdate . "tool_call") (toolCallId . "mixed-tool")
+                 (title . "Mixed output") (status . "pending")
+                 (content . [((type . "content")
+                              (content . ((type . "text") (text . "first\n"))))
+                             ((type . "content")
+                              (content . ((type . "text") (text . "  second\n"))))
+                             ((type . "content")
+                              (content . ((type . "image") (mimeType . "image/png")
+                                          (data . ,shepherd-tests--png))))
+                             ((type . "content")
+                              (content . ((type . "text") (text . "third\n"))))
+                             ((type . "content")
+                              (content . ((type . "text") (text . "fourth  "))))])))
+      (shepherd-tests--with-activity session prompt
+        (let* ((tool (shepherd--tool-block session "mixed-tool"))
+               (start (shepherd--view-body-start tool))
+               (end (shepherd--view-end tool))
+               (image-start (next-single-property-change start 'shepherd-image nil end))
+               (image-end (next-single-property-change image-start 'shepherd-image nil end)))
+          (should-not (invisible-p start))
+          (should (shepherd-image-p (get-text-property image-start 'shepherd-image)))
+          (should (equal (buffer-substring-no-properties start image-start) "first\n\n  second\n"))
+          (should (equal (buffer-substring-no-properties image-end end) "\nthird\n\nfourth  \n")))))))
+
 (ert-deftest shepherd-tool-image-content-survives-status-but-not-replacement ()
   "Status updates cannot erase images, and replacement cannot retain them."
   (save-window-excursion
@@ -4809,7 +4959,6 @@ titled after the scaffolding sentence."
                                   '((sessionUpdate . "tool_call_update")
                                     (toolCallId . "image-tool") (status . "completed")))
           (should (eq (nth 1 (shepherd-block-contents block)) image))
-          (should (shepherd--tool-folded-p block))
           (shepherd--set-folded session block nil)
           (goto-char (shepherd--view-body-start block))
           (search-forward "first")
@@ -6249,6 +6398,47 @@ Expect a nonzero exit if REJECT is non-nil."
             (should (eq (shepherd-block-status question) 'expired))
             (should (equal sent (unless (eq event 'stop)
                                   '(((jsonrpc . "2.0") (id . 9) (result . ((action . "cancel"))))))))))))))
+
+(ert-deftest shepherd-question-custom-agent-keeps-unlinked-fields-independent ()
+  "An unrelated ask completion leaves both fields of the custom form answerable."
+  (shepherd-tests--with-transcript session
+    (let ((shepherd-agent-command nil)
+          (params `((sessionId . ,(shepherd-session-id session)) (mode . "form")
+                    (message . "Choose a direction and add a note")
+                    (requestedSchema . ((type . "object")
+                                        (properties . ((direction (type . "string") (title . "Direction")
+                                                                  (enum . ["North" "South"]))
+                                                       (direction__other (type . "string")
+                                                                         (title . "Direction — Other"))))))))
+          sent)
+      ;; An explicit command remains custom even if it launches omp and the
+      ;; current global setting would start a built-in session.
+      (setf (shepherd-session-agent-command session) '("omp" "acp"))
+      (cl-letf (((symbol-function 'shepherd--send-raw)
+                 (lambda (_session message) (push message sent) t))
+                ((symbol-function 'completing-read)
+                 (lambda (_prompt choices &rest _)
+                   (if (test-completion "Submit answers" choices) "Submit answers"
+                     (should (test-completion "North" choices))
+                     "North")))
+                ((symbol-function 'read-string)
+                 (lambda (prompt &rest _)
+                   (should (string-prefix-p "Direction — Other" prompt))
+                   "Use the back door")))
+        (shepherd-send-prompt session "Choose")
+        (setq sent nil)
+        (shepherd--apply-update session '((sessionUpdate . "tool_call") (name . "ask") (toolCallId . "call")))
+        (let ((unlinked (shepherd-tests--deliver-question session 9 params)))
+          (shepherd-tests--deliver-question session 10 (cons '(toolCallId . "call") params))
+          (shepherd--apply-update session '((sessionUpdate . "tool_call_update") (toolCallId . "call")
+                                            (status . "completed")))
+          (should (equal sent '(((jsonrpc . "2.0") (id . 10) (result . ((action . "cancel")))))))
+          (shepherd-answer-question session unlinked)
+          (should (equal (car sent)
+                         '((jsonrpc . "2.0") (id . 9)
+                           (result . ((action . "accept")
+                                      (content . ((direction . "North")
+                                                  (direction__other . "Use the back door")))))))))))))
 
 (ert-deftest shepherd-permission-filter-answers-string-and-numeric-ids ()
   "Framed agent requests preserve valid IDs and resolve selected/cancelled outcomes."

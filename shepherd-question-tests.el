@@ -88,7 +88,7 @@
                    "Up — Climb higher")))
               ((symbol-function 'read-string)
                (lambda (&rest _) (ert-fail "Named choice unexpectedly opened a text prompt"))))
-      (should (equal (shepherd-question-read (shepherd-question-prepare schema))
+      (should (equal (shepherd-question-read (shepherd-question-prepare schema t))
                      '((q0 . "north")))))))
 
 (ert-deftest shepherd-question-form-null-companion-constraints-are-absent ()
@@ -120,7 +120,7 @@
                  (should-not typed)
                  (setq typed t)
                  "Sibling project")))
-      (should (equal (shepherd-question-read (shepherd-question-prepare schema))
+      (should (equal (shepherd-question-read (shepherd-question-prepare schema t))
                      '((scope__other . "Sibling project")))))))
 
 (ert-deftest shepherd-question-form-excludes-ambiguous-oneof-aliases ()
@@ -170,7 +170,7 @@
                    (lambda (&rest _)
                      (unless custom (ert-fail "Colliding named choice opened a text prompt"))
                      custom-text)))
-          (should (equal (shepherd-question-read (shepherd-question-prepare schema))
+          (should (equal (shepherd-question-read (shepherd-question-prepare schema t))
                          (if custom `((q0__other . ,custom-text)) `((q0 . ,label))))))))))
 
 (ert-deftest shepherd-question-form-review-switches-between-named-and-other ()
@@ -208,7 +208,7 @@
                        (should-not prompted-other)
                        (setq prompted-other t)
                        custom))))
-          (should (equal (shepherd-question-read (shepherd-question-prepare schema))
+          (should (equal (shepherd-question-read (shepherd-question-prepare schema t))
                          (if start-other '((q0 . "south") (note . "Leave untouched"))
                            `((q0__other . ,custom) (note . "Leave untouched")))))
           (should-not picks)
@@ -230,7 +230,7 @@
                  (should (equal (sort (all-completions "" table) #'string-lessp)
                                 '("1. Other (type your own) — Blue-green" "Submit answers")))
                  "Submit answers")))
-      (should (equal (shepherd-question-read (shepherd-question-prepare schema))
+      (should (equal (shepherd-question-read (shepherd-question-prepare schema t))
                      '((q0__other . "Blue-green")))))))
 
 (ert-deftest shepherd-question-form-required-radio-retains-its-wire-choice-with-other ()
@@ -263,7 +263,7 @@
                      (should-not prompted-other)
                      (setq prompted-other t)
                      "sideways")))
-          (should (equal (shepherd-question-read (shepherd-question-prepare schema))
+          (should (equal (shepherd-question-read (shepherd-question-prepare schema t))
                          (if custom '((direction . "south") (direction__other . "sideways"))
                            '((direction . "south")))))
           (should-not attempts)
@@ -292,7 +292,7 @@
                (lambda (&rest _)
                  (should-not attempts)
                  "Basil")))
-      (should (equal (shepherd-question-read (shepherd-question-prepare schema))
+      (should (equal (shepherd-question-read (shepherd-question-prepare schema t))
                      '((flavors . ["salt" "pepper"]) (flavors__other . "Basil"))))
       (should-not attempts))))
 
@@ -317,7 +317,7 @@
                (lambda (prompt &rest _)
                  (should (string-prefix-p "Delivery details" prompt))
                  "Use the back door")))
-      (should (equal (shepherd-question-read (shepherd-question-prepare schema))
+      (should (equal (shepherd-question-read (shepherd-question-prepare schema t))
                      '((direction . "North") (direction__other . "Use the back door")))))))
 
 (ert-deftest shepherd-question-form-false-and-omission-serialize-differently ()

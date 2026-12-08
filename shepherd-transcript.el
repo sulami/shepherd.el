@@ -418,12 +418,15 @@ or line-numbered output requires one unambiguous reported file."
   "Return BLOCK's detail heading without its trailing newline, or nil.
 Tools and reasoning get disclosure glyphs only when they have a body.
 Folded reasoning includes a preview; unfolded reasoning shows its full body."
-  (let* ((folded (shepherd-block-folded block))
-         (body (string-trim (or (shepherd-block-text block) "")))
-         (foldable (or (not (string-empty-p body))
-                       (cl-some #'shepherd-image-p (shepherd-block-contents block))))
+  (let* ((kind (shepherd-block-kind block))
+         (folded (shepherd-block-folded block))
+         (body (unless (eq kind 'tool) (string-trim (shepherd-block-text block))))
+         (foldable (if (eq kind 'tool)
+                       (shepherd--tool-has-body-p block)
+                     (or (not (string-empty-p body))
+                         (cl-some #'shepherd-image-p (shepherd-block-contents block)))))
          (glyph (if foldable (if folded "▸ " "▾ ") "  ")))
-    (pcase (shepherd-block-kind block)
+    (pcase kind
       ('tool
        (let ((failed (equal (shepherd-block-status block) "failed")))
          (concat glyph
@@ -642,12 +645,9 @@ offsets become live transcript positions and heading markers."
     ('notice 'shepherd-notice)
     (_ nil)))
 
-(defun shepherd--tool-folded-p (block)
-  "Non-nil when BLOCK's output should be folded.
-Any output at all, not merely more than one line: the heading already
-states what the call did, and a row that sometimes expands and sometimes
-does not makes the transcript's height unpredictable."
-  (or (not (string-empty-p (string-trim (or (shepherd-block-text block) ""))))
+(defun shepherd--tool-has-body-p (block)
+  "Non-nil when BLOCK has text or images to disclose."
+  (or (not (string-empty-p (shepherd-block-text block)))
       (cl-some #'shepherd-image-p (shepherd-block-contents block))))
 
 ;;;; Renderer
@@ -1050,13 +1050,18 @@ rail's cell keeps its glyph rather than a background of its own."
       ('image (shepherd-image-insert (shepherd-block-extra block) session block))
       ('tool
        (if (cl-some #'shepherd-image-p (shepherd-block-contents block))
-           (let ((first t))
+           (let (previous)
              (dolist (part (shepherd-block-contents block))
-               (unless (or first (bolp)) (insert "\n"))
-               (setq first nil)
-               (if (shepherd-image-p part)
-                   (shepherd-image-insert part session block)
-                 (shepherd--insert-tool-text block part))))
+               (let ((image (shepherd-image-p part)))
+                 ;; Adjacent text uses the preview's separator even after a
+                 ;; trailing newline; images just need their own line.
+                 (when (and previous (or (not (bolp))
+                                         (and (stringp previous) (not image))))
+                   (insert "\n"))
+                 (if image
+                     (shepherd-image-insert part session block)
+                   (shepherd--insert-tool-text block part))
+                 (setq previous part))))
          (shepherd--insert-tool-text block text)))
       (_ (insert text)))
     ;; Keep image controls' link styling while adding the body font family.
@@ -1174,7 +1179,7 @@ end-of-turn call would then skip the parser."
     (unless (shepherd-block-settled block)
       (setf (shepherd-block-settled block) t)
       (when (and (eq (shepherd-block-kind block) 'tool)
-                 (shepherd--tool-folded-p block))
+                 (shepherd--tool-has-body-p block))
         (setf (shepherd-block-folded block) t)))
     (shepherd-view-refresh session block)))
 
