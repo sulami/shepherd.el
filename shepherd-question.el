@@ -37,7 +37,7 @@
   (or (integerp value) (and (floatp value) (< (abs value) 1.0e+INF))))
 
 (defconst shepherd-question--max-integer (1- (expt 2 53))
-  "Largest safe integer in omp's JavaScript number representation.")
+  "Largest integer that remains precise across JSON implementations.")
 
 (defun shepherd-question--safe-integer-p (value)
   (and (integerp value) (<= (abs value) shepherd-question--max-integer)))
@@ -446,7 +446,7 @@ Signal `shepherd-question-unsupported' if SCHEMA is not supported."
 
 (defun shepherd-question-preview (message fields)
   "Describe MESSAGE and its offered FIELDS without reading or including answers.
-Use the same labels as the completion picker, in the order omp sent them."
+Use the same labels as the completion picker, in the order the agent sent them."
   (let* ((message (string-trim message))
          (generic (or (equal message "Fill in the form")
                       (string-match-p "\\`Answer [0-9]+ questions\\'" message)))

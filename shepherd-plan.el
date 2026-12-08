@@ -14,11 +14,9 @@
 ;; `plan' session updates, and the slash commands from
 ;; `available_commands_update'.
 ;;
-;; Plans are read as structured entries, never parsed out of prose.  omp
-;; resends the full list after every `todo' tool call, so the newest update
-;; replaces the previous list within its turn.  Earlier turns keep their
-;; checklists, while repeated updates do not bury the transcript under
-;; near-identical checklists.
+;; Plans are read as structured entries, never parsed out of prose.  The
+;; newest update replaces the previous list within its turn.  Earlier turns
+;; keep their checklists without filling the transcript with repeated updates.
 ;;
 ;; Entry status is one of "pending", "in_progress" or "completed". Prefer
 ;; the first in-progress entry, falling back to the first unfinished entry.
@@ -39,7 +37,7 @@
 
 
 (defgroup shepherd nil
-  "Run and observe omp sessions from Emacs."
+  "Run and observe ACP agent sessions from Emacs."
   :group 'tools
   :prefix "shepherd-")
 

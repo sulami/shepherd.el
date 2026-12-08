@@ -51,7 +51,7 @@
 (declare-function shepherd-plan-summary "shepherd-plan" (session))
 
 (defgroup shepherd nil
-  "Run and observe omp sessions from Emacs."
+  "Run and observe ACP agent sessions from Emacs."
   :group 'tools
   :prefix "shepherd-")
 
@@ -903,7 +903,8 @@ reported snapshots.  Sparse link bindings leave TAB and motion alone."
   "Insert SESSION's question BLOCK and return the position after its row."
   (let ((start (point))
         (status (shepherd-block-status block)))
-    (insert (propertize "omp asks: " 'face 'shepherd-heading) (shepherd-block-title block) "\n  ")
+    (insert (propertize "Agent asks: " 'face 'shepherd-heading)
+            (shepherd-block-title block) "\n  ")
     (if (eq status 'pending)
         (progn
           ;; Options are ordinary text: inspecting or copying one does not

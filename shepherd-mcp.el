@@ -69,7 +69,7 @@
 (defvar shepherd--mcp-file-servers)
 
 (defgroup shepherd nil
-  "Run and observe omp sessions from Emacs."
+  "Run and observe ACP agent sessions from Emacs."
   :group 'tools
   :prefix "shepherd-")
 
@@ -507,8 +507,7 @@ the refresh, because that is the one case the user must act on."
 SCOPE defaults to the server's advertised scopes, or \"mcp\".
 
 The browser is opened on the authorization URL and the redirect is caught on
-a loopback listener, so the whole flow happens without leaving Emacs.  omp
-cannot do this over ACP, which is why it is here.
+a loopback listener, so no copying or pasting is needed.
 
 Not interactive: `shepherd-mcp-authorize' is the command, and it completes
 over the declared remote servers.  Keeping one entry point means the prompt

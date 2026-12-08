@@ -11,24 +11,13 @@
 
 ;;; Commentary:
 
-;; The protocol layer: one `omp acp' child process per session, spoken to
-;; over newline-delimited JSON-RPC on stdio.
+;; Each session owns an ACP agent process.  ACP uses newline-delimited
+;; JSON-RPC on stdio.  A `session/prompt' request stays outstanding until
+;; the turn finishes, when its response carries the stop reason.  This is
+;; how Shepherd tracks a running turn without consulting the agent's files.
 ;;
-;; Two things here are load-bearing and were established by driving the real
-;; agent rather than by reading a spec:
-;;
-;; * omp frames messages as one JSON object per line.  There are no
-;;   Content-Length headers, so this is not LSP framing.
-;;
-;; * `session/prompt' *resolves* when the turn finishes, and only then.  Its
-;;   resolution carries `stopReason'.  So a turn is in flight exactly while a
-;;   prompt request is outstanding, and that request is the authoritative
-;;   mid-turn signal.  Nothing on disk can tell you this: the transcript file
-;;   is appended to while the turn runs, and the `.lock.os' files beside it
-;;   are left behind by finished sessions, so neither distinguishes a busy
-;;   session from an idle one.
-;;
-;; Notifications arrive with no id; responses carry the id we sent.
+;; Notifications have no id. Requests have a method and an id, and
+;; responses carry the corresponding request's id without a method.
 
 ;;; Code:
 
@@ -39,22 +28,41 @@
 (require 'shepherd-question)
 
 (defgroup shepherd nil
-  "Run and observe omp sessions from Emacs."
+  "Run and observe ACP agent sessions from Emacs."
   :group 'tools
   :prefix "shepherd-")
 
+(defcustom shepherd-agent-command nil
+  "Command for an ACP agent speaking JSON-RPC over stdio.
+Set this to a list of strings: the executable followed by its arguments,
+for example (\"gemini\" \"--acp\").  No shell is involved and Shepherd does
+not add arguments.  Use an absolute executable path or a name on `exec-path'.
+The process starts in your home directory, so relative arguments resolve
+the same way for chats and history operations.  The session's project
+directory is sent separately in the ACP request.
+New sessions and stored-session discovery use this command; live sessions
+keep the command they started with.
+
+Nil uses the built-in omp integration: `shepherd-executable',
+`shepherd-extra-arguments', CLI approval modes, editor access, generated
+titles, transcript cost breakdowns and native deletion.  Other agents use
+ACP for session history, titles and usage when they provide them."
+  :type '(choice (const :tag "Built-in omp integration" nil)
+                 (cons :tag "ACP command" (string :tag "Executable")
+                       (repeat :tag "Arguments" string))))
+
 (defcustom shepherd-executable nil
-  "Path to the omp executable.
+  "Path to the executable for the built-in omp integration.
 When nil, search `exec-path' and then the mise install location."
   :type '(choice (const :tag "Find automatically" nil) file))
 
 (defcustom shepherd-extra-arguments nil
-  "Extra command line arguments passed after `acp'.
-Useful for `--profile' or `--model'."
+  "Extra arguments for the built-in omp integration, such as `--model'.
+For a custom agent, put its arguments in `shepherd-agent-command' instead."
   :type '(repeat string))
 
 (defcustom shepherd-emacs-access t
-  "Let local chats use emacsclient to interact with this Emacs.
+  "Let built-in omp chats use emacsclient to interact with this Emacs.
 Starting or resuming a chat reuses this editor's Unix socket or starts
 its server.  The agent gets guidance to consult live buffers when useful;
 no buffer contents are sent at startup.  Use this only for trusted chats:
@@ -67,11 +75,8 @@ do not get the integration."
   :type 'boolean)
 
 (defcustom shepherd-mcp-servers nil
-  "MCP servers declared to omp for every session this client creates.
-omp in ACP mode ignores its own `mcp.json' entirely: the ACP client owns the
-server list, which is why `~/.omp/agent/mcp.json' has no effect here and the
-servers have to be named in `session/new', `session/load' and
-`session/resume'.  Each entry is a plist:
+  "MCP servers to send to the ACP agent when creating or attaching a session.
+Each entry is a plist:
 
   (:name \"filesystem\" :command \"npx\" :args (\"-y\" \"pkg\" \"/tmp\")
    :env ((\"TOKEN\" . \"abc\")))
@@ -81,26 +86,13 @@ servers have to be named in `session/new', `session/load' and
 `:name' is required.  `:type' is \"stdio\" when omitted, else \"http\" or
 \"sse\"; stdio takes `:command', `:args' and `:env', the remote transports
 take `:url' and `:headers'.  Environment and header values are sent
-literally: omp resolves a bare name from its own environment and runs a
-value starting with \"!\" as a command, so a secret can be kept out of this
-variable.
-
-A server that fails to connect does not cost the session: omp answers with
-`Internal error' plus that server's name and message in `data.details',
-shepherd drops it from the request, retries, and records a notice.  The
-remaining servers still connect.  Servers are connected when the process is
-created: an existing session keeps the list it started with until it is
-restarted, which changing its approval mode does.
+literally; how the agent interprets those values depends on the agent.
+With omp, a named server that fails to connect can be skipped and the
+request retried.  Existing sessions keep the servers they connected to.
 
 A remote server that needs OAuth is authorised with `shepherd-mcp-login',
 which stores the token in `shepherd-mcp-token-file' and sends it as the
-`Authorization' header.  omp's own MCP credentials are not used in ACP mode,
-so that login is the only way to give a session a token.
-
-MCP tools arrive as ordinary ACP tool calls and are mounted as `xd://'
-devices, so nothing else in this client has to know they exist.  omp treats
-them as write-tier, so under `always-ask' it denies them itself and never
-asks the client: `write' or `yolo' is required to use them.
+`Authorization' header.  Agents control permissions for their MCP tools.
 
 Servers added with `shepherd-mcp-add' are saved in `shepherd-mcp-file'
 instead, and are sent alongside these."
@@ -138,9 +130,9 @@ go through; `always-ask' denies every write."
 
 (defcustom shepherd-permission-action 'ask
   "How to answer agent permission requests.
-`ask' shows a prompt in the session buffer and waits for a decision;
-`cancel' rejects immediately (the request still gets a reply, so the turn
-does not hang); `approve' allows once without asking."
+`ask' asks whether to allow once, and `approve' allows once without asking.
+Both cancel if no one-time allowance is offered.  `cancel' never asks or
+selects an option, but still answers so the turn does not hang."
   :type '(choice (const :tag "Ask me" ask)
                  (const :tag "Always cancel" cancel)
                  (const :tag "Always allow once" approve)))
@@ -165,7 +157,7 @@ run the hook again until all pending questions have been retired."
   :type 'hook)
 
 (defcustom shepherd-generate-titles t
-  "Whether to name a session by asking a small model to summarise its prompt.
+  "Whether the built-in omp integration uses a small model to name a session.
 The first prompt only says what was typed; a generated title says what the
 session turned out to be about, which is what makes a list of chats
 scannable.  Generation runs in a separate, throwaway agent process, so it
@@ -257,9 +249,11 @@ Activity failures survive reconnects and later turns.")
   (children nil :documentation "An activity group's blocks, newest first; model order remains chronological."))
 
 (cl-defstruct (shepherd-session (:constructor shepherd-session--create))
-  "A single omp session driven by this Emacs."
+  "A single ACP session driven by this Emacs."
   (id nil)
   (cwd nil)
+  (agent-command nil :documentation "Custom agent argv captured at start, or nil for omp.")
+  (initial-open nil :documentation "Non-nil until the first successful attach to a stored custom session.")
   (title nil :documentation "Display name: a local manual/generated name, else
 the agent's stored title, else the first prompt.  See `shepherd-session-label'.")
   (user-titled nil :documentation "Non-nil when a manual or restored local name
@@ -299,11 +293,14 @@ The callback is called with the whole response object.")
   (buffer-fill nil)
   (stderr "" :documentation "Recent stderr, for error reporting.")
   (cost nil)
+  (cost-currency nil :documentation "Currency of the last cost reported over ACP.")
   (tokens nil)
   (config-options nil
-                  :documentation "Alist of config id -> option plist from the agent.
-Each entry has :id, :category, :current and :options, where :options is
-the selectable values.")
+                  :documentation "Config option plists in the order advertised by the agent.
+:options is a list of (VALUE . LABEL) pairs, with group values flattened.")
+  (agent-capabilities 'unknown
+                      :documentation "Initialize result's agentCapabilities, or `unknown' before initialization.")
+  (agent-title nil :documentation "Title supplied by the agent, separate from local overrides.")
   (last-error nil)
   (diffs nil
          :documentation "Edit snapshots from the current turn, newest first.
@@ -380,7 +377,7 @@ user's shell path, so the mise install location is checked explicitly."
 
 (defun shepherd--process-filter (session chunk)
   "Handle CHUNK of output from SESSION's process.
-omp writes one JSON object per line, so partial lines are buffered."
+ACP frames messages by newline, so partial lines are buffered."
   (setf (shepherd-session-buffer-fill session)
         (concat (or (shepherd-session-buffer-fill session) "") chunk))
   ;; Take one line at a time, re-reading the slot each iteration and
@@ -421,36 +418,45 @@ omp writes one JSON object per line, so partial lines are buffered."
     (if (alist-get 'method message)
         (shepherd--handle-notification session message line)
       (when-let* ((id (alist-get 'id message)))
-        (shepherd--handle-response session id message)))))
+        (shepherd--handle-response session id message line)))))
 
-(defun shepherd--handle-response (session id message)
-  "Resolve SESSION's pending request ID with MESSAGE."
+(defun shepherd--handle-response (session id message &optional line)
+  "Resolve SESSION's pending request ID with MESSAGE.  LINE is its JSON."
   (let ((entry (gethash id (shepherd-session-pending session))))
     (when entry
       (remhash id (shepherd-session-pending session))
       (when (shepherd--expire-questions session 'request id)
         (shepherd--notify-question-change session))
-      (funcall (cdr entry) message))))
+      (funcall (cdr entry)
+               (if (and line (equal (car entry) "initialize")
+                        (shepherd-session-agent-command session))
+                   ;; Capability objects such as resume distinguish {} from null.
+                   (json-parse-string line :object-type 'alist :null-object :null)
+                 message)))))
 
 (defun shepherd--handle-notification (session message &optional line)
   "Apply notification or agent request MESSAGE to SESSION.  LINE is its JSON."
-  (let* ((method (alist-get 'method message))
-         (params (alist-get 'params message)))
+  (let ((method (alist-get 'method message))
+        (params (alist-get 'params message))
+        (id (assq 'id message)))
     (cond
-     ;; The agent asking permission would block the turn forever if ignored,
-     ;; so answer the way a headless client must: allow nothing implicitly.
-     ((string= method "session/request_permission")
+     ((and id (equal method "session/request_permission"))
       (shepherd--answer-permission session message))
-     ((string= method "elicitation/create")
-      ;; Preserve schema literals: false, null and {} have distinct meanings
-      ;; in forms, whereas the streaming update handlers use nil for all three.
+     ((and id (equal method "elicitation/create"))
+      ;; Preserve JSON Schema literals when handling a form.
       (shepherd--receive-question
        session (if line
                    (json-parse-string line :object-type 'alist :false-object :false :null-object :null)
                  message)))
-     ((string= method "session/update")
-      (shepherd--apply-update session (alist-get 'update params)))
-     (t nil))))
+     (id
+      (shepherd--send-raw
+       session `((jsonrpc . "2.0") (id . ,(or (cdr id) :null))
+                 (error . ((code . -32601) (message . "Method not found"))))))
+     ((and (equal method "session/update")
+           (or (not (shepherd-session-agent-command session))
+               (not (shepherd-session-id session))
+               (equal (alist-get 'sessionId params) (shepherd-session-id session))))
+      (shepherd--apply-update session (alist-get 'update params))))))
 
 (defun shepherd--active-ask-id (session)
   "Return the active omp ask tool ID, independently of queued transcript rows."
@@ -596,128 +602,139 @@ Without SCOPE the connection is gone. Otherwise release the peer's requests."
       (shepherd--notify-question-change session))))
 
 (defun shepherd--answer-permission (session message)
-  "Answer the permission request MESSAGE for SESSION.
-The request id is top-level, beside `method' -- not inside `params',
-where a notification's payload would put it.  Getting this wrong means
-no reply is ever sent and the turn waits forever, so it is read from
-MESSAGE here.
-
-The reply shape follows ACP: `selected' with the chosen `optionId', or
-`cancelled'.  Rejecting must still send a reply, otherwise the turn
-blocks."
+  "Answer permission request MESSAGE with a one-time allowance or cancellation."
   (let ((id (alist-get 'id message))
         (params (alist-get 'params message)))
     (when (or (stringp id) (numberp id))
-      (let* ((options (alist-get 'options params))
-             (tool (alist-get 'title (alist-get 'toolCall params)))
-             (allow (alist-get 'optionId
-                               (cl-find-if (lambda (o)
-                                             (string-prefix-p "allow"
-                                                              (or (alist-get 'kind o) "")))
-                                           options)))
-             (choice (pcase shepherd-permission-action
-                       ('approve 'allow)
-                       ('cancel 'cancel)
-                       (_ (shepherd--ask-permission session tool options))))
-             (outcome (if (and (eq choice 'allow) allow)
-                          `((outcome . "selected") (optionId . ,allow))
-                        `((outcome . "cancelled")))))
+      (let* ((target (alist-get 'sessionId params))
+             (once (and (not (eq shepherd-permission-action 'cancel))
+                        (not (shepherd-session-cancelling session))
+                        (stringp target)
+                        (equal target (shepherd-session-id session))
+                        (cl-loop for option across (or (alist-get 'options params) [])
+                                 for option-id = (alist-get 'optionId option)
+                                 when (and (equal (alist-get 'kind option) "allow_once")
+                                           (stringp option-id))
+                                 return option-id)))
+             (allowed (and once
+                           (or (eq shepherd-permission-action 'approve)
+                               (and (shepherd--ask-permission
+                                     session (alist-get 'title (alist-get 'toolCall params)))
+                                    (not (shepherd-session-cancelling session))))))
+             (outcome (if allowed
+                          `((outcome . "selected") (optionId . ,once))
+                        '((outcome . "cancelled")))))
         (shepherd--send-raw
-         session `((jsonrpc . "2.0")
-                   (id . ,id)
-                   (result . ((outcome . ,outcome)))))))))
+         session `((jsonrpc . "2.0") (id . ,id) (result . ((outcome . ,outcome)))))))))
 
-(defun shepherd--ask-permission (session tool options)
-  "Ask the user about TOOL for SESSION, given OPTIONS.
-Returns `allow' or `cancel'.  Runs inside the process filter, so it must
-use a plain blocking prompt rather than a command's minibuffer setup.
-
-A quit or an error must not escape: it would unwind past the reply and
-leave the prompt request pending, which is the hang this function exists
-to prevent.  Any failure therefore degrades to `cancel'."
-  (let* ((label (or tool "a tool"))
-         (allow (cl-find-if (lambda (o)
-                              (string-prefix-p "allow" (or (alist-get 'kind o) "")))
-                            options)))
-    (if (not allow)
-        'cancel
-      (condition-case nil
-          (unwind-protect
-              (progn
-                (setf (shepherd-session-permission session) label)
-                (shepherd--activity-for-turn session)
-                (shepherd--refresh-display session)
-                (redisplay)
-                (if (y-or-n-p (format "shepherd (%s) wants to: %s — allow? "
-                                      (shepherd--short-name session) label))
-                    'allow
-                  'cancel))
-            (setf (shepherd-session-permission session) nil)
-            (shepherd--refresh-display session))
-        (quit 'cancel)
-        (error 'cancel)))))
+(defun shepherd--ask-permission (session tool)
+  "Ask whether SESSION may run TOOL once.  Return nil on rejection or quit."
+  (let ((label (or tool "a tool")))
+    ;; Do not unwind past the reply when a prompt is cancelled or unavailable.
+    (condition-case nil
+        (unwind-protect
+            (progn
+              (setf (shepherd-session-permission session) label)
+              (shepherd--activity-for-turn session)
+              (shepherd--refresh-display session)
+              (redisplay)
+              (y-or-n-p (format "shepherd (%s) wants to: %s — allow once? "
+                                (shepherd--short-name session) label)))
+          (setf (shepherd-session-permission session) nil)
+          (shepherd--refresh-display session))
+      ((quit error) nil))))
 
 (defun shepherd--short-name (session)
   "Return a short label for SESSION, for prompts and messages."
   (file-name-nondirectory
    (directory-file-name (shepherd-session-cwd session))))
 
+(defun shepherd--config-select-choices (options)
+  "Flatten ACP select OPTIONS to (VALUE . LABEL) pairs in agent order."
+  (let (choices)
+    (cl-labels ((record (choice)
+                  (push (cons (alist-get 'value choice) (alist-get 'name choice)) choices)))
+      (mapc (lambda (option)
+              (if (assq 'group option)
+                  (mapc #'record (alist-get 'options option))
+                (record option)))
+            options))
+    (nreverse choices)))
+
 (defun shepherd--store-config-options (session options)
-  "Record the agent's config OPTIONS on SESSION.
-OPTIONS is the `configOptions' array from `session/new' or
-`session/set_config_option'.  Each entry is flattened to :id, :category,
-:current and :options, the last being (VALUE . NAME) pairs."
+  "Replace SESSION's config options with the agent's full OPTIONS array."
   (setf (shepherd-session-config-options session)
-        (mapcar (lambda (option)
-                  (list :id (alist-get 'id option)
-                        :category (alist-get 'category option)
-                        :current (alist-get 'currentValue option)
-                        :options (mapcar (lambda (choice)
-                                           (cons (alist-get 'value choice)
-                                                 (alist-get 'name choice)))
-                                         (alist-get 'options option))))
-                options)))
+        (cl-loop for option across (or options [])
+                 for type = (or (alist-get 'type option)
+                                (unless (shepherd-session-agent-command session) "select"))
+                 for current = (alist-get 'currentValue option)
+                 when (member type '("select" "boolean"))
+                 collect (list :id (alist-get 'id option)
+                               :name (alist-get 'name option)
+                               :description (alist-get 'description option)
+                               :category (alist-get 'category option)
+                               :type type
+                               :current (if (and (equal type "boolean") (not current))
+                                            :false current)
+                               :options (if (equal type "boolean")
+                                            '((t . "On") (:false . "Off"))
+                                          (shepherd--config-select-choices
+                                           (alist-get 'options option)))))))
 
 (defun shepherd-config-option (session id)
   "Return SESSION's config option whose id is ID, or nil."
   (cl-find-if (lambda (option) (equal (plist-get option :id) id))
               (shepherd-session-config-options session)))
 
+(defun shepherd-config-option-for-category (session category &optional fallback-id)
+  "Return SESSION's first option in CATEGORY, falling back to omp's FALLBACK-ID."
+  (or (cl-find category (shepherd-session-config-options session)
+               :test #'equal :key (lambda (option) (plist-get option :category)))
+      (when (and fallback-id (not (shepherd-session-agent-command session)))
+        (shepherd-config-option session fallback-id))))
+
 (defun shepherd-current-model (session)
   "Return SESSION's current model value, or nil when unknown."
-  (plist-get (shepherd-config-option session "model") :current))
+  (plist-get (shepherd-config-option-for-category session "model" "model") :current))
 
 (defun shepherd-config-value (session id)
   "Return SESSION's current value for config option ID, or nil."
   (plist-get (shepherd-config-option session id) :current))
 
 (defun shepherd-model-label (session)
-  "Return a short display name for SESSION's current model.
-Strips the provider prefix so the mode line stays readable."
-  (when-let* ((model (shepherd-current-model session)))
-    (let ((slash (cl-position ?/ model :from-end t)))
-      (if slash (substring model (1+ slash)) model))))
+  "Return the current model's display label for SESSION, if known."
+  (let* ((option (shepherd-config-option-for-category session "model" "model"))
+         (model (plist-get option :current)))
+    (when (stringp model)
+      (if (shepherd-session-agent-command session)
+          (or (cdr (assoc model (plist-get option :options))) model)
+        (let ((slash (cl-position ?/ model :from-end t)))
+          (if slash (substring model (1+ slash)) model))))))
 
 (defun shepherd-set-config-option (session id value &optional callback)
   "Set SESSION's config option ID to VALUE.
 CALLBACK is called with the session once the agent confirms."
   (unless (eq (shepherd-session-status session) 'idle)
     (user-error "Cannot change options while the session is busy"))
-  (shepherd--request
-   session "session/set_config_option"
-   `((sessionId . ,(shepherd-session-id session))
-     (configId . ,id)
-     (value . ,value))
-   (lambda (reply)
-     (if-let* ((error (alist-get 'error reply)))
-         ;; Report and stop: running the callback would print a success
-         ;; message for a change the agent rejected.
-         (message "shepherd: could not set %s: %s"
-                  id (alist-get 'message error))
-       (shepherd--store-config-options
-        session (alist-get 'configOptions (alist-get 'result reply)))
-       (shepherd--notify session)
-       (when callback (funcall callback session))))))
+  (let* ((option (shepherd-config-option session id))
+         (boolean (equal (plist-get option :type) "boolean"))
+         (params `((sessionId . ,(shepherd-session-id session))
+                   (configId . ,id)
+                   (value . ,value))))
+    (when (shepherd-session-agent-command session)
+      (unless option (user-error "Session has no %s option" id))
+      (unless (assoc value (plist-get option :options))
+        (user-error "Value %S is not available for %s" value id)))
+    (when boolean (push '(type . "boolean") params))
+    (shepherd--request
+     session "session/set_config_option" params
+     (lambda (reply)
+       (if-let* ((reason (shepherd--reply-error reply)))
+           (message "shepherd: could not set %s: %s" id reason)
+         (shepherd--store-config-options
+          session (alist-get 'configOptions (alist-get 'result reply)))
+         (shepherd--notify session)
+         (when callback (funcall callback session)))))))
 
 (defun shepherd--refresh-display (session)
   "Refresh SESSION's view status without running the turn hook."
@@ -757,16 +774,15 @@ and reporting that as a crash would be a lie the user cannot dismiss."
             (shepherd-session-buffer-fill session) nil
             (shepherd-session-status session) 'error
             (shepherd-session-last-error session)
-            (format "omp exited (%s%s)%s"
+            (format "%s exited (%s%s)%s"
+                    (file-name-nondirectory (or (car (shepherd-session-agent-command session)) "omp"))
                     (string-trim event)
                     (if (integerp code) (format ", code %d" code) "")
                     (let ((stderr (string-trim (or (shepherd-session-stderr session) ""))))
                       (if (string-empty-p stderr) "" (format ": %s" stderr))))
             (shepherd-session-pending session) (make-hash-table :test #'eq))
       (shepherd--expire-questions session)
-      (shepherd--add-notice session
-                            (format "omp exited: %s"
-                                    (shepherd-session-last-error session)))
+      (shepherd--add-notice session (shepherd-session-last-error session))
       (shepherd--notify session))))
 
 ;;; Transcript model
@@ -1164,9 +1180,15 @@ replacement.  Status-only updates must leave the previous parts intact."
       ;; rather than wait for the turn to end.
       (setf (shepherd-session-cost session)
             (alist-get 'amount (alist-get 'cost update))
+            (shepherd-session-cost-currency session)
+            (alist-get 'currency (alist-get 'cost update))
             (shepherd-session-tokens session)
             (alist-get 'used update))
       (shepherd--refresh-display session))
+     ((equal kind "session_info_update")
+      (when-let* ((title (assq 'title update)))
+        (when (shepherd--note-agent-title session (cdr title))
+          (shepherd--notify session))))
      ((equal kind "config_option_update")
       ;; The agent changed its own options (model, thinking, mode) rather
       ;; than being told to; the payload carries the full option set.
@@ -1259,14 +1281,15 @@ into one argument per character, which omp would pass to the command."
                  name arg)))
       (vconcat args)))))
 
-(defun shepherd--mcp-server-entry (server)
+(defun shepherd--mcp-server-entry (server &optional cwd)
   "Return SERVER, a plist from `shepherd-mcp-servers', as an ACP McpServer.
-Fields omp rejects as an object are always sent as arrays, and `env' is
-mandatory for stdio even when empty: omp reads it unconditionally and
-answers a missing or non-array value with an opaque internal error."
+With CWD, use the standard ACP stdio form with an absolute command and no
+transport tag.  Otherwise keep omp's stdio encoding."
   (let* ((name (plist-get server :name))
          (type (shepherd--mcp-type server))
-         (entry (list (cons 'name name) (cons 'type type))))
+         (entry (if (and cwd (equal type "stdio"))
+                    (list (cons 'name name))
+                  (list (cons 'name name) (cons 'type type)))))
     (when (string-empty-p (or name ""))
       (error "MCP server entry has no :name: %S" server))
     (pcase type
@@ -1274,6 +1297,12 @@ answers a missing or non-array value with an opaque internal error."
        (let ((command (plist-get server :command)))
          (unless (and (stringp command) (not (string-empty-p command)))
            (error "MCP stdio server %s has no :command" name))
+         (when (and cwd (not (file-name-absolute-p command)))
+           (setq command (if (file-name-directory command)
+                             (expand-file-name command cwd)
+                           (or (executable-find command)
+                               (error "MCP stdio server %s: executable %s not found on PATH"
+                                      name command)))))
          (setq entry (append entry
                              (list (cons 'command command)
                                    (cons 'args (shepherd--mcp-args server))
@@ -1317,7 +1346,7 @@ answers a missing or non-array value with an opaque internal error."
   "Write `shepherd--mcp-file-servers' to `shepherd-mcp-file'."
   (condition-case err
       (with-temp-file shepherd-mcp-file
-        (insert ";; MCP servers declared to omp by shepherd; see `shepherd-mcp-add'.\n")
+        (insert ";; MCP servers declared by Shepherd; see `shepherd-mcp-add'.\n")
         (let ((print-length nil) (print-level nil))
           (prin1 shepherd--mcp-file-servers (current-buffer)))
         (insert "\n"))
@@ -1329,6 +1358,11 @@ answers a missing or non-array value with an opaque internal error."
 
 (shepherd--load-mcp-servers)
 
+(defun shepherd--reply-error-details (reply)
+  "Return omp's optional error details field, if present in REPLY."
+  (let ((data (alist-get 'data (alist-get 'error reply))))
+    (when (listp data) (alist-get 'details data))))
+
 (defun shepherd--reply-error (reply)
   "Return REPLY's error as one readable line.
 ACP answers a failed `session/new' with `Internal error' in `message' and
@@ -1337,7 +1371,7 @@ and its connection error -- so the message alone says nothing useful."
   (let ((error (alist-get 'error reply)))
     (when error
       (let ((message (alist-get 'message error))
-            (details (alist-get 'details (alist-get 'data error))))
+            (details (shepherd--reply-error-details reply)))
         (if (and details (not (equal details message)))
             (format "%s: %s" message details)
           message)))))
@@ -1390,85 +1424,148 @@ and its connection error -- so the message alone says nothing useful."
                               (format "Chat has no editor integration: %s" (error-message-string err)))
              nil))))
 
+(defun shepherd--snapshot-agent-command ()
+  "Capture argv independently of later edits to the customization or its strings."
+  (mapcar #'copy-sequence shepherd-agent-command))
+
+(defun shepherd--agent-argv (command approval &optional editor-env)
+  "Return COMMAND verbatim, or build omp's argv with APPROVAL and EDITOR-ENV."
+  (or command
+      (append (list (shepherd-executable) "acp" "--approval-mode" (symbol-name approval))
+              (when editor-env (list "--extension" shepherd--emacs-extension))
+              shepherd-extra-arguments)))
+
+(defun shepherd--agent-launch-directory (command)
+  "Use the same launch directory for COMMAND regardless of the invoking buffer."
+  (if command (expand-file-name "~/") default-directory))
+
 (defun shepherd--spawn-process (session)
-  "Create SESSION's omp process and return it.
+  "Create SESSION's ACP agent process and return it.
 The process writes its stdout into a hidden buffer that nobody displays:
 the transcript is rendered from the session's blocks, so the two must not
 be the same buffer.  When they were, `quit-window' with
 `kill-buffer-on-exit' killed the transcript, which also killed the session's
 only data and left the struct pointing at a dead buffer."
   (let* ((name (format "shepherd:%s" (shepherd--short-name session)))
-         (editor-env (shepherd--emacs-environment))
-         (process-environment (append editor-env process-environment)))
-    (setf (shepherd-session-proc-buffer session)
-          (generate-new-buffer (format " *%s*" name)))
-    (make-process
-     :name name
-     :buffer (shepherd-session-proc-buffer session)
-     ;; Every flag goes after `acp': that subcommand owns them, and
-     ;; `--approval-mode' before `acp' is parsed as a global flag with
-     ;; different semantics.
-     :command (append (list (shepherd-executable) "acp"
-                            "--approval-mode"
-                            (symbol-name (shepherd-session-approval session)))
-                      (when editor-env (list "--extension" shepherd--emacs-extension))
-                      shepherd-extra-arguments)
-     :coding 'utf-8-unix
-     :noquery t
-     :connection-type 'pipe
-     :filter (lambda (proc chunk)
-               (when (and (eq proc (shepherd-session-process session))
-                          (not (eq (shepherd-session-status session) 'stopped)))
-                 (shepherd--process-filter session chunk)))
-     :sentinel (lambda (proc event)
-                 (shepherd--process-sentinel session proc event))
-     :stderr (make-pipe-process
-              :name (format "%s-stderr" name)
-              :noquery t
-              :filter (lambda (_proc chunk)
-                        (let ((text (concat (shepherd-session-stderr session)
-                                            chunk)))
-                          (setf (shepherd-session-stderr session)
-                                (substring text (max 0 (- (length text) 4000))))))))))
+         (command (shepherd-session-agent-command session))
+         (default-directory (shepherd--agent-launch-directory command))
+         (editor-env (unless command (shepherd--emacs-environment)))
+         (argv (shepherd--agent-argv command (shepherd-session-approval session) editor-env))
+         (process-environment (append editor-env process-environment))
+         (buffer (generate-new-buffer (format " *%s*" name)))
+         stderr process)
+    (unwind-protect
+        (progn
+          (setq stderr
+                (make-pipe-process
+                 :name (format "%s-stderr" name) :noquery t
+                 :filter (lambda (_proc chunk)
+                           (let ((text (concat (shepherd-session-stderr session) chunk)))
+                             (setf (shepherd-session-stderr session)
+                                   (substring text (max 0 (- (length text) 4000))))))))
+          (setq process
+                (make-process
+                 :name name :buffer buffer :command argv :stderr stderr
+                 :coding 'utf-8-unix :noquery t :connection-type 'pipe
+                 :filter (lambda (proc chunk)
+                           (when (and (eq proc (shepherd-session-process session))
+                                      (not (eq (shepherd-session-status session) 'stopped)))
+                             (shepherd--process-filter session chunk)))
+                 :sentinel (lambda (proc event)
+                             (shepherd--process-sentinel session proc event))))
+          (setf (shepherd-session-proc-buffer session) buffer)
+          process)
+      (unless process
+        (when stderr (delete-process stderr))
+        (kill-buffer buffer)))))
+
+(defun shepherd--agent-capability (session key)
+  "Return the advertised agent capability KEY for SESSION, if available."
+  (let ((capabilities (shepherd-session-agent-capabilities session)))
+    (and (listp capabilities) (alist-get key capabilities))))
+
+(defun shepherd--supports-resume-p (session)
+  "Return non-nil if SESSION's agent supports reconnecting without replay."
+  (or (not (shepherd-session-agent-command session))
+      (let* ((capabilities (shepherd--agent-capability session 'sessionCapabilities))
+             (resume (and (listp capabilities) (assq 'resume capabilities))))
+        (and resume (listp (cdr resume))))))
+
+(defun shepherd--resume-unsupported-message ()
+  "Explain why an existing transcript cannot safely be reconnected."
+  "This ACP agent does not support reconnecting without replay (session/resume); reopen the stored session separately or start a new session")
+
+(defun shepherd--attach-method (session session-id method)
+  "Choose the attach METHOD for SESSION-ID using SESSION's capabilities."
+  (cond
+   ((not session-id) "session/new")
+   ((not (shepherd-session-agent-command session)) (or method "session/load"))
+   ((equal method "session/resume")
+    (if (shepherd--supports-resume-p session) method
+      (error "%s" (shepherd--resume-unsupported-message))))
+   ((eq t (shepherd--agent-capability session 'loadSession)) "session/load")
+   ((shepherd--supports-resume-p session) "session/resume")
+   (t (error "This ACP agent does not support reopening sessions (session/load or session/resume)"))))
+
+(defun shepherd--set-connection-error (session reason)
+  "Settle SESSION in error without discarding its transcript or queued prompt."
+  (setf (shepherd-session-status session) 'error
+        (shepherd-session-last-error session) reason
+        (shepherd-session-pending session) (make-hash-table :test #'eq)
+        (shepherd-session-cancelling session) nil
+        (shepherd-session-turn-started session) nil))
 
 (defun shepherd--handshake (session callback session-id &optional method)
   "Initialize SESSION's process, then attach it and call CALLBACK.
-SESSION-ID, when given, is the stored session to attach to, using METHOD:
-`session/load' replays the conversation, `session/resume' picks it up
-without replaying.  METHOD defaults to `session/load'."
-  (condition-case err
-      (shepherd--request
-       session "initialize"
-       `((protocolVersion . ,shepherd--protocol-version)
-         (clientCapabilities . ((elicitation . ((form . ,(make-hash-table))))))
-         (clientInfo . ((name . "shepherd")
-                        (version . "0.1.0"))))
-       (lambda (reply)
-         (if-let* ((error (alist-get 'error reply)))
-             (progn
-               (setf (shepherd-session-status session) 'error
-                     (shepherd-session-last-error session)
-                     (alist-get 'message error)
-                     (shepherd-session-pending session) (make-hash-table :test #'eq)
-                     (shepherd-session-cancelling session) nil
-                     (shepherd-session-turn-started session) nil)
+SESSION-ID, when given, is the stored session to attach to.  METHOD is
+`session/resume' when the local transcript must be kept without replay."
+  (let* ((custom (shepherd-session-agent-command session))
+         (empty-object (make-hash-table))
+         (capabilities `((elicitation . ((form . ,empty-object))))))
+    (when custom
+      (push `(session . ((configOptions . ((boolean . ,empty-object))))) capabilities))
+    (condition-case err
+        (shepherd--request
+         session "initialize"
+         `((protocolVersion . ,shepherd--protocol-version)
+           (clientCapabilities . ,capabilities)
+           (clientInfo . ((name . "shepherd")
+                          (version . "0.1.0"))))
+         (lambda (reply)
+           (let* ((result (alist-get 'result reply))
+                  (version (alist-get 'protocolVersion result)))
+             (cond
+              ((alist-get 'error reply)
+               (shepherd--set-connection-error session (shepherd--reply-error reply))
                (shepherd--notify session))
-           (shepherd--attach-session session callback session-id method))))
-    (error
-     (setf (shepherd-session-status session) 'error
-           (shepherd-session-last-error session) (error-message-string err)
-           (shepherd-session-pending session) (make-hash-table :test #'eq)
-           (shepherd-session-cancelling session) nil
-           (shepherd-session-turn-started session) nil)
-     (shepherd--notify session))))
+              ((and custom (not (eql version shepherd--protocol-version)))
+               ;; Detach before deleting so the sentinel cannot replace the reason.
+               (let ((process (shepherd-session-process session)))
+                 (setf (shepherd-session-process session) nil)
+                 (when (process-live-p process) (delete-process process)))
+               (shepherd--set-connection-error
+                session (if version
+                            (format "Unsupported ACP protocol version: %s (expected %s)"
+                                    version shepherd--protocol-version)
+                          "ACP initialize response did not specify a protocol version"))
+               (shepherd--notify session))
+              (t
+               (setf (shepherd-session-agent-capabilities session)
+                     (alist-get 'agentCapabilities result))
+               (when custom
+                 (setf (shepherd-session-config-options session) nil
+                       (shepherd-session-commands session) nil))
+               (shepherd--attach-session session callback session-id method nil
+                                         (and custom (alist-get 'authMethods result))))))))
+      (error
+       (shepherd--set-connection-error session (error-message-string err))
+       (shepherd--notify session)))))
 
 (defun shepherd-start (directory &optional callback session-id)
-  "Start an omp session in DIRECTORY, returning it immediately.
+  "Start an ACP session in DIRECTORY, returning it immediately.
 CALLBACK is called with the session once it is ready to take a prompt.
-When SESSION-ID is given, the agent resumes that existing session in
-DIRECTORY instead of creating a new one, which is how a session survives
-an Emacs restart: omp stores transcripts itself, so the id is all that
-needs keeping.
+With SESSION-ID, attach to an existing session in DIRECTORY if the agent
+supports it.  Without SESSION-ID, create a new session.
 
 A session is usable before its process is ready: prompts sent while it
 initialises are queued on the session and flushed by the handshake, so a
@@ -1479,8 +1576,10 @@ command that starts a session can send its first prompt without waiting."
          ;; months ago.
          (session (shepherd-session--create :cwd default-directory
                                             :id session-id
+                                            :initial-open (and shepherd-agent-command session-id t)
                                             :status 'starting
-                                            :approval shepherd-approval-mode
+                                            :agent-command (shepherd--snapshot-agent-command)
+                                            :approval (unless shepherd-agent-command shepherd-approval-mode)
                                             :last-activity (float-time)))
          (process (shepherd--spawn-process session)))
     (setf (shepherd-session-process session) process)
@@ -1491,12 +1590,22 @@ command that starts a session can send its first prompt without waiting."
     (shepherd--handshake session callback session-id "session/load")
     session))
 
+(defun shepherd--initial-open-partial-p (session)
+  "Return non-nil if SESSION has agent content from an unfinished first open."
+  (and (shepherd-session-initial-open session)
+       ;; Notices, elicitation requests and unsent prompts are local UI,
+       ;; not agent history delivered by `session/update'.
+       (cl-some (lambda (block)
+                  (and (not (memq (shepherd-block-kind block) '(notice question)))
+                       (not (eq (shepherd-block-extra block) 'queued))))
+                (shepherd-session-blocks session))))
+
 (defun shepherd-restart (session approval &optional callback)
-  "Restart SESSION's process with APPROVAL, calling CALLBACK when ready.
-An idle session can change approval mode; an errored one can reconnect.
-omp reads `--approval-mode' once, at startup, and exposes no ACP option for
-it, so restarting is the only way to change it.  The conversation is picked
-up again with `session/resume', without replaying the transcript on screen.
+  "Restart SESSION's agent, calling CALLBACK when ready.
+APPROVAL is the CLI approval mode for built-in omp, nil for other agents.
+An established conversation requires `session/resume', without replaying
+its transcript.  A failed first open of a stored custom session can be
+retried unless it already added agent content to the transcript.
 
 The new process is created before the old one is deleted, so a failure to
 spawn leaves the old process and session state in place.  Once spawned it
@@ -1505,16 +1614,25 @@ being reported as a crash.  A failed handshake leaves a recoverable error
 and retains any queued prompt; the failed original turn is not retried."
   (unless (memq (shepherd-session-status session) '(idle error))
     (user-error "Cannot restart while the session is busy"))
-  (unless (memq approval '(always-ask always-ask-cached write yolo))
-    (user-error "Unknown approval mode: %s" approval))
+  (if (shepherd-session-agent-command session)
+      (when approval (user-error "CLI approval modes are only available with omp"))
+    (setq approval (or approval shepherd-approval-mode))
+    (unless (memq approval '(always-ask always-ask-cached write yolo))
+      (user-error "Unknown approval mode: %s" approval)))
   (let* ((old (shepherd-session-process session))
-         ;; Spawning installs its own output buffer, so capture the old one
-         ;; before starting and restore it if spawning fails.
+         (default-directory (shepherd-session-cwd session))
          (old-buffer (shepherd-session-proc-buffer session))
          (old-approval (shepherd-session-approval session))
          (recovering (eq (shepherd-session-status session) 'error))
          (session-id (shepherd-session-id session))
+         (initial-open (shepherd-session-initial-open session))
          process)
+    (when (shepherd--initial-open-partial-p session)
+      (user-error "The initial open left a partial transcript; stop this session and reopen it from the sessions list"))
+    (when (and session-id (not initial-open)
+               (not (eq (shepherd-session-agent-capabilities session) 'unknown))
+               (not (shepherd--supports-resume-p session)))
+      (user-error "%s" (shepherd--resume-unsupported-message)))
     ;; The spawn reads this slot for --approval-mode.  Do not change the
     ;; lifecycle state until it succeeds: the old connection still owns it.
     (setf (shepherd-session-approval session) approval)
@@ -1539,14 +1657,22 @@ and retains any queued prompt; the failed original turn is not retried."
           (shepherd-session-plan session) nil
           (shepherd-session-buffer-fill session) nil
           (shepherd-session-stderr session) "")
+    (when initial-open
+      ;; Usage can arrive before any transcript blocks.  Do not carry it
+      ;; over from a connection that never finished opening.
+      (setf (shepherd-session-cost session) nil
+            (shepherd-session-cost-currency session) nil
+            (shepherd-session-tokens session) nil))
     (shepherd--expire-questions session)
     (when (process-live-p old) (delete-process old))
     (when (buffer-live-p old-buffer) (kill-buffer old-buffer))
-    (shepherd--add-notice session (if recovering
-                                    "reconnecting session after error"
-                                  (format "approval mode: %s" approval)))
+    (shepherd--add-notice session (cond (recovering "reconnecting session after error")
+                                        ((not (eq old-approval approval))
+                                         (format "approval mode: %s" approval))
+                                        (t "reconnecting session")))
     (shepherd--restore-rename session)
-    (shepherd--handshake session callback session-id "session/resume")
+    (shepherd--handshake session callback session-id
+                         (if initial-open "session/load" "session/resume"))
     session))
 
 (defun shepherd--mcp-failure-server (reply &optional excluded)
@@ -1560,8 +1686,7 @@ cwd, an unreadable store -- as an MCP problem and silently dropping tools.
 EXCLUDED names are skipped: they were already dropped by an earlier retry.
 Without that, the same failure would be found again on every retry and the
 handshake would recurse until the stack ran out."
-  (let* ((error (alist-get 'error reply))
-         (details (alist-get 'details (alist-get 'data error))))
+  (let ((details (shepherd--reply-error-details reply)))
     (when (stringp details)
       (let ((server (cl-find-if (lambda (server)
                                   (let ((name (plist-get server :name)))
@@ -1573,117 +1698,151 @@ handshake would recurse until the stack ran out."
                                         shepherd--mcp-file-servers))))
         (when server (plist-get server :name))))))
 
-(defun shepherd--mcp-servers-json (&optional excluded)
-  "Return every declared MCP server as the JSON array omp expects.
-EXCLUDED names are left out, which is how the handshake retry drops one
-server without losing the others.  `shepherd-mcp-servers' wins over
-`shepherd-mcp-file' when both name the same server, so a value set in the
-init file is never shadowed by one added interactively.  An empty list has
-to stay `[]': omp iterates the field, and `json-serialize' turns nil into an
-object, which makes every session fail to start."
-  (let ((seen (make-hash-table :test #'equal))
-        servers)
+(defun shepherd--mcp-servers-json (&optional excluded session)
+  "Return declared MCP servers as a JSON array for SESSION.
+For a custom agent, omit transports it did not advertise (except stdio,
+which is always supported).  EXCLUDED lists servers already dropped on an
+omp retry.  `shepherd-mcp-servers' takes precedence over the file."
+  (let* ((custom (and session (shepherd-session-agent-command session)))
+         (transports (and custom (shepherd--agent-capability session 'mcpCapabilities)))
+         (cwd (and custom (shepherd-session-cwd session)))
+         (seen (make-hash-table :test #'equal))
+         servers)
     (dolist (server (append shepherd-mcp-servers shepherd--mcp-file-servers))
-      (let ((name (plist-get server :name)))
-        (unless (or (member name excluded)
-                    (gethash (format "%s" name) seen))
-          (puthash (format "%s" name) t seen)
-          (push server servers))))
-    (vconcat (mapcar #'shepherd--mcp-server-entry (nreverse servers)))))
+      (let* ((name (plist-get server :name))
+             (key (format "%s" name)))
+        (unless (or (member name excluded) (gethash key seen))
+          (puthash key t seen)
+          (unless (and custom
+                       (pcase (shepherd--mcp-type server)
+                         ("http" (not (eq t (alist-get 'http transports))))
+                         ("sse" (not (eq t (alist-get 'sse transports))))))
+            (push (shepherd--mcp-server-entry server cwd) servers)))))
+    (vconcat (nreverse servers))))
 
-(defun shepherd--attach-session (session callback &optional session-id method excluded)
+(defun shepherd--read-auth-method (session methods)
+  "Ask which of SESSION's advertised in-band METHODS to use, or return nil."
+  (when (and (vectorp methods) (not noninteractive) (not (active-minibuffer-window)))
+    (let ((choices (cl-loop for method across methods
+                            for kind = (alist-get 'type method)
+                            for id = (alist-get 'id method)
+                            when (and (stringp id) (member kind '(nil "agent")))
+                            collect (cons (format "%s (%s)" (or (alist-get 'name method) id) id)
+                                          id))))
+      (when choices
+        (condition-case nil
+            (cdr (assoc (completing-read
+                         (format "Sign in to %s: " (car (shepherd-session-agent-command session)))
+                         (cons '("Cancel") choices) nil t nil nil "Cancel")
+                        choices))
+          ((quit error) nil))))))
+
+(defun shepherd--authenticate-for-attach (session methods reason retry callback)
+  "Offer SESSION's in-band METHODS in response to REASON, then RETRY on success.
+CALLBACK receives the session if authentication fails or is not started."
+  (let* ((process (shepherd-session-process session))
+         (method-id (shepherd--read-auth-method session methods)))
+    ;; Reading from the minibuffer can let an exit or a user stop run.
+    (when (and (eq process (shepherd-session-process session))
+               (eq (shepherd-session-status session) 'starting))
+      (cl-labels ((fail (reason)
+                    (shepherd--set-connection-error
+                     session (concat reason ". Sign in using the agent outside Shepherd, then retry."))
+                    (shepherd--notify session)
+                    (when callback (funcall callback session))))
+        (if (not method-id)
+            (fail reason)
+          (condition-case err
+              (shepherd--request
+               session "authenticate" `((methodId . ,method-id))
+               (lambda (reply)
+                 (cond
+                  ((alist-get 'error reply)
+                   (fail (format "Agent authentication failed: %s" (shepherd--reply-error reply))))
+                  ((assq 'result reply)
+                   (condition-case err
+                       (funcall retry)
+                     (error (fail (error-message-string err)))))
+                  (t (fail "The agent did not confirm authentication")))))
+            (error (fail (error-message-string err)))))))))
+
+(defun shepherd--attach-session (session callback &optional session-id method excluded auth-methods)
   "Attach SESSION to SESSION-ID, or create a new one, then call CALLBACK.
-
-Attaching to a stored session uses `session/load' by default: load replays
-the conversation as `session/update' notifications, so the transcript is
-rebuilt from it, and every replay arrives before the request is answered --
-2100 updates landed ahead of the reply on a large session -- which means
-nothing else has to wait for them.
-
-METHOD overrides that choice.  A restart passes `session/resume', which
-picks the conversation up without replaying it: the blocks it would replay
-are already in the transcript, and a second copy is the only thing the user
-would see.
-
-EXCLUDED is a list of MCP server names to leave out.  It is set by the retry
-below and is not a user option: a server that cannot connect must not cost
-the whole session.  `session/resume' -- which every approval-mode change and
-every reconnect uses -- fails outright on one such server, so without this a
-single bad entry locks the user out of the session they already had.  Only
-the server named in the error is dropped, and only for this attempt, so a
-second bad entry is found by the next retry instead of everything vanishing
-at once."
+METHOD is `session/load' for an initial open or `session/resume' to
+reconnect without replaying into an established transcript.
+EXCLUDED contains servers skipped on an omp-specific MCP retry.
+AUTH-METHODS are available for one authentication attempt on this attachment."
   (condition-case err
-      (shepherd--request
-       session (if session-id (or method "session/load") "session/new")
-       (if session-id
-           `((sessionId . ,session-id)
-             (cwd . ,(shepherd-session-cwd session))
-             (mcpServers . ,(shepherd--mcp-servers-json excluded)))
-         `((cwd . ,(shepherd-session-cwd session))
-           (mcpServers . ,(shepherd--mcp-servers-json excluded))))
-       (lambda (reply)
-         (let ((retrying nil))
-           (cond
-            ((alist-get 'error reply)
-             (let ((culprit (shepherd--mcp-failure-server reply excluded)))
-               (if culprit
-                   ;; Retry without the server that failed.  The session is
-                   ;; worth more than one server's tools, and the entry stays
-                   ;; declared so the next start tries it again.
-                   (progn
-                     (setq retrying t)
-                     (shepherd--add-notice
-                      session
-                      (format "MCP server %s failed to connect and was skipped: %s"
-                              culprit
-                              (or (alist-get 'details
-                                             (alist-get 'data (alist-get 'error reply)))
-                                  "no details")))
-                     (shepherd--attach-session
-                      session callback session-id method (cons culprit excluded)))
-                 (setf (shepherd-session-status session) 'error
-                       (shepherd-session-last-error session)
-                       (shepherd--reply-error reply)
-                       (shepherd-session-pending session) (make-hash-table :test #'eq)
-                       (shepherd-session-cancelling session) nil
-                       (shepherd-session-turn-started session) nil))))
-            (t
-             (setf (shepherd-session-id session)
-                   (or (alist-get 'sessionId (alist-get 'result reply)) session-id)
-                   (shepherd-session-status session) 'idle
-                   (shepherd-session-last-error session) nil)
-             ;; Each skipped server already has its own notice with the
-             ;; reason; this is the one line that says the session as a
-             ;; whole is missing tools, which the per-server lines alone
-             ;; leave the reader to infer.
-             (when excluded
-               (shepherd--add-notice
-                session
-                (format "started without %d MCP server%s: %s"
-                        (length excluded)
-                        (if (= 1 (length excluded)) "" "s")
-                        (string-join (reverse excluded) ", "))))
-             (shepherd--store-config-options
-              session (alist-get 'configOptions (alist-get 'result reply)))
-             ;; A stored session's own title comes from the agent's files; a
-             ;; live one is named after its first prompt below.
-             (when (and session-id (not (shepherd-session-user-titled session)))
-               (shepherd--apply-stored-title session session-id))))
-           ;; The retry owns the rest of the handshake: notifying or flushing
-           ;; here as well would send queued prompts twice and call CALLBACK
-           ;; for a session that is not attached yet.
-           (unless retrying
-             (shepherd--notify session)
-             ;; Prompts typed before the process was ready go out now, in order.
-             (shepherd--flush-queued session)
-             (when callback (funcall callback session))))))
+      (let* ((custom (shepherd-session-agent-command session))
+             (attach-method (shepherd--attach-method session session-id method))
+             (params `((cwd . ,(shepherd-session-cwd session))
+                       (mcpServers . ,(shepherd--mcp-servers-json excluded session)))))
+        (when session-id (push (cons 'sessionId session-id) params))
+        (cl-labels
+            ((on-reply
+              (reply)
+              (cond
+               ((and custom (eql -32000 (alist-get 'code (alist-get 'error reply))))
+                ;; A refused load can leave visible replay behind. Retrying it
+                ;; after sign-in would add a second copy to this transcript.
+                (if (and (equal attach-method "session/load")
+                         (shepherd--initial-open-partial-p session))
+                    (progn
+                      (shepherd--set-connection-error
+                       session (concat (shepherd--reply-error reply)
+                                       ". Sign in outside Shepherd, then stop and reopen this session"
+                                       " to reload its partial history."))
+                      (shepherd--notify session)
+                      (when callback (funcall callback session)))
+                  (let ((methods auth-methods))
+                    (setq auth-methods nil)
+                    (shepherd--authenticate-for-attach
+                     session methods (shepherd--reply-error reply)
+                     (lambda () (shepherd--request session attach-method params #'on-reply))
+                     callback))))
+               (t
+                (if-let* ((culprit (and (not custom) (shepherd--mcp-failure-server reply excluded))))
+                    (progn
+                      (shepherd--add-notice
+                       session
+                       (format "MCP server %s failed to connect and was skipped: %s"
+                               culprit (shepherd--reply-error-details reply)))
+                      ;; This retry owns the ready notification and queued prompt.
+                      (shepherd--attach-session
+                       session callback session-id method (cons culprit excluded)))
+                  (let* ((result (alist-get 'result reply))
+                         (id (if (and custom session-id) session-id
+                               (or (alist-get 'sessionId result) session-id)))
+                         (reason (or (shepherd--reply-error reply)
+                                     (when (and custom (not (stringp id)))
+                                       "ACP session/new response did not provide a session ID"))))
+                    (if reason
+                        (shepherd--set-connection-error session reason)
+                      (setf (shepherd-session-id session) id
+                            (shepherd-session-initial-open session) nil
+                            (shepherd-session-status session) 'idle
+                            (shepherd-session-last-error session) nil)
+                      (when excluded
+                        (shepherd--add-notice
+                         session
+                         (format "started without %d MCP server%s: %s"
+                                 (length excluded)
+                                 (if (= 1 (length excluded)) "" "s")
+                                 (string-join (reverse excluded) ", "))))
+                      (when (and custom (equal attach-method "session/resume")
+                                 (not (equal method "session/resume")))
+                        (shepherd--add-notice session "Reopened without history: the ACP agent does not support session/load"))
+                      (when (or (not custom) (assq 'configOptions result))
+                        (shepherd--store-config-options session (alist-get 'configOptions result)))
+                      (when (and session-id (not (shepherd-session-user-titled session)))
+                        (shepherd--apply-stored-title session session-id)))
+                    (shepherd--notify session)
+                    ;; Prompts typed during initialization wait until attach succeeds.
+                    (shepherd--flush-queued session)
+                    (when callback (funcall callback session))))))))
+          (shepherd--request session attach-method params #'on-reply)))
     (error
-     (setf (shepherd-session-status session) 'error
-           (shepherd-session-last-error session) (error-message-string err)
-           (shepherd-session-pending session) (make-hash-table :test #'eq)
-           (shepherd-session-cancelling session) nil
-           (shepherd-session-turn-started session) nil)
+     (shepherd--set-connection-error session (error-message-string err))
      (shepherd--notify session))))
 
 (defun shepherd-busy-p (session)
@@ -1721,8 +1880,7 @@ takes a queued prompt back."
     (shepherd--start-prompt-block session text t)
     (shepherd--notify session)
     (when (eq (shepherd-session-status session) 'error)
-      (shepherd-restart session (or (shepherd-session-approval session)
-                                    shepherd-approval-mode)))
+      (shepherd-restart session (shepherd-session-approval session)))
     session)))
 
 (defun shepherd-steer-cancel (session)
@@ -1864,9 +2022,19 @@ handling readable."
     (when-let* ((prompt (shepherd-session-turn-prompt session))
                 (activity (shepherd-block-activity prompt)))
       (setf (shepherd-block-status activity) "failed"))
-    (setf (shepherd-session-status session) 'error
-          (shepherd-session-last-error session)
-          (shepherd--reply-error reply)))
+    (let ((reason (shepherd--reply-error reply)))
+      ;; A failed turn (for example a rate limit) doesn't detach an ACP
+      ;; session.  Minimal agents cannot resume it on another connection.
+      (if (and (shepherd-session-agent-command session)
+               (not (eql (alist-get 'code (alist-get 'error reply)) -32000)))
+          (progn
+            (setf (shepherd-session-status session) 'idle)
+            (shepherd--add-notice session (concat "Turn failed: " reason))
+            (when (shepherd-session-queued-steer session)
+              (shepherd--add-notice session (concat "Queued prompt not sent: "
+                                                    (shepherd-steer-cancel session)))))
+        (setf (shepherd-session-status session) 'error
+              (shepherd-session-last-error session) reason))))
    (t
     (setf (shepherd-session-status session) 'idle)))
   ;; The turn is over, so a pending stop has been carried out: the agent
@@ -1915,8 +2083,7 @@ a notice.  No cancel is sent for a turn whose request has already failed."
           (shepherd--add-notice
            session (format "turn stopped; queued prompt not sent: %s"
                            (shepherd-steer-cancel session))))
-        (shepherd-restart session (or (shepherd-session-approval session)
-                                      shepherd-approval-mode)))
+        (shepherd-restart session (shepherd-session-approval session)))
     (unless (shepherd-busy-p session)
       (user-error "Session is not running a turn"))
     ;; A stop already under way is not sent twice.  omp's own cancel returns
@@ -2084,23 +2251,32 @@ process keeps writing to blocks regardless."
 
 ;;; Titles
 
-;; A session with no name is a session you cannot find again, and omp's
-;; `session/list' reply carries no title: only ids, directories and
-;; timestamps.  The names exist in the transcripts themselves, as a `title'
-;; record at the head of each jsonl file, so they have to be read from there.
-;;
-;; Three sources, in order: a saved local name (manual or generated), the
-;; agent's own stored title, then the first line of the first prompt.  The
-;; provisional title makes a brand new session identifiable in the list before
-;; the agent has had a turn to name it.
+;; Local names outrank standard ACP titles.  Built-in omp sessions can also
+;; get their title or first prompt from their transcript; a new live session
+;; has a provisional title from its first prompt until a better name arrives.
 
 (defconst shepherd-title-limit 40
   "Characters kept from a prompt in a provisional session title.
 Long enough to tell two prompts apart, short enough for a list row.")
 
 (defvar shepherd--renamed (make-hash-table :test #'equal)
-  "Session id -> a local name given by the user or generated by Shepherd.
+  "Local session keys to names given by the user or generated by Shepherd.
 Loaded from `shepherd-names-file' and written back on every change.")
+
+(defun shepherd--name-scope (command)
+  "Return a stable namespace for COMMAND without persisting its arguments."
+  (when command
+    (secure-hash 'sha256 (encode-coding-string
+                          (json-serialize (vconcat command)) 'utf-8-unix))))
+
+(defun shepherd--name-key (scope session-id)
+  "Return the key for SESSION-ID in SCOPE, retaining legacy omp keys."
+  (if scope (cons scope session-id) session-id))
+
+(defun shepherd--session-name-key (session)
+  "Return the local name key for SESSION."
+  (shepherd--name-key (shepherd--name-scope (shepherd-session-agent-command session))
+                      (shepherd-session-id session)))
 
 (defvar shepherd--title-targets
   (make-hash-table :test #'eq :weakness 'key)
@@ -2179,16 +2355,17 @@ partially created file is removed; callers must skip naming without it."
         (ignore-errors (delete-file path))))))
 
 (defun shepherd-request-title (session prompt)
-  "Ask a throwaway agent to name SESSION after PROMPT, and return that agent.
-Return nil if a private workspace, memory-off config or child process
-cannot be created.  The throwaway session never enters `shepherd--sessions'
-and is never listed or notified.  Its blocks collect the answer that
+  "Ask a throwaway omp agent to name SESSION after PROMPT.
+Return the throwaway session, or nil for a custom agent or if a private
+workspace, memory-off config or child process cannot be created.  It is
+never listed or notified.  Its blocks collect the answer that
 `shepherd--apply-generated-title' reads out into SESSION's name.
 
 The real session is untouched until the title arrives, so a slow or failed
 generation costs nothing but the name it would have given.  A session whose
 name the user or the agent already set is not asked about at all."
-  (when (memq (shepherd-session-title-source session) '(nil provisional))
+  (when (and (not (shepherd-session-agent-command session))
+             (memq (shepherd-session-title-source session) '(nil provisional)))
     ;; Recorded up front, so a second prompt cannot start a second agent:
     ;; the slot doubles as "a name has been asked for".
     (setf (shepherd-session-title-source session) 'provisional)
@@ -2215,7 +2392,8 @@ provisional name or interfering with its real prompt."
             (error "Title generation requires a memory-off config"))
           (let ((process (shepherd--title-spawn-process agent)))
             (puthash agent session shepherd--title-targets)
-            (set-process-filter process (shepherd--title-filter agent))
+            (set-process-filter process
+                                (shepherd--worker-filter agent #'shepherd--title-handle-message))
             (set-process-sentinel
              process (lambda (_proc _event) (shepherd--title-finish agent)))
             (setf (shepherd-title-resources-timer resources)
@@ -2223,8 +2401,7 @@ provisional name or interfering with its real prompt."
                                   (lambda () (shepherd--title-finish agent))))
             (shepherd--request
              agent "initialize"
-             `((protocolVersion . ,shepherd--protocol-version)
-               (clientInfo . ((name . "shepherd") (version . "0.1.0"))))
+             (shepherd--worker-initialize-params)
              (lambda (reply)
                (if (alist-get 'error reply)
                    (shepherd--title-finish agent)
@@ -2262,19 +2439,34 @@ startup failure can release everything through `shepherd--title-finish'."
           (shepherd-session-process agent)
           (shepherd-title-resources-process resources))))
 
-(defun shepherd--title-filter (agent)
-  "Return a process filter for title AGENT's process.
-This is a stripped-down `shepherd--process-filter': the naming agent gets no
-transcript, no notifications and no turn bookkeeping, so a line either
-produces text for the name or is ignored."
-  (lambda (_proc chunk)
-    (when (buffer-live-p (shepherd-session-proc-buffer agent))
-      (setf (shepherd-session-buffer-fill agent)
-            (concat (or (shepherd-session-buffer-fill agent) "") chunk))
-      (let (line)
-        (while (setq line (shepherd--take-line agent))
-          (when (not (string-empty-p (string-trim line)))
-            (shepherd--title-handle-line agent line)))))))
+(defun shepherd--worker-filter (worker &optional handle-message)
+  "Return an ACP process filter for WORKER with optional HANDLE-MESSAGE."
+  (let (parts draining deferred)
+    (lambda (_proc chunk)
+      ;; A reply sent inside a filter may itself let Emacs read output.
+      ;; Drain that output only after the remainder of the current chunk.
+      (if draining
+          (push chunk deferred)
+        (setq draining t)
+        (unwind-protect
+            (let (queued)
+              (while chunk
+                (let ((start 0) newline)
+                  (while (setq newline (string-search "\n" chunk start))
+                    (let* ((part (substring chunk start newline))
+                           (line (if parts
+                                     (mapconcat #'identity (nreverse (cons part parts)) "")
+                                   part)))
+                      (setq parts nil start (1+ newline))
+                      (shepherd--worker-handle-line worker line handle-message)))
+                  ;; Keep incomplete pieces without recopying or rescanning
+                  ;; the earlier pieces each time the pipe yields a chunk.
+                  (when (< start (length chunk))
+                    (push (if (zerop start) chunk (substring chunk start)) parts)))
+                (unless queued
+                  (setq queued (nreverse deferred) deferred nil))
+                (setq chunk (pop queued))))
+          (setq draining nil))))))
 
 (defun shepherd--title-send (agent prompt)
   "Create AGENT's session in its own directory and send it PROMPT.
@@ -2310,21 +2502,25 @@ stdio process per title."
                      (alist-get 'message error)))
           (shepherd--title-finish agent)))))))
 
-(defun shepherd--title-handle-line (agent line)
-  "Dispatch one JSON LINE from title AGENT.
-Keyed on the presence of `method', as the real filter is: an agent request
-carries a top-level id as well, and treating one as a reply would let its
-id collide with ours."
-  (let ((message (condition-case nil
-                     (json-parse-string line :object-type 'alist
-                                            :null-object nil
-                                            :false-object nil)
-                   (error nil))))
-    (when message
-      (if (alist-get 'method message)
-          (shepherd--title-handle-message agent message)
-        (when-let* ((id (alist-get 'id message)))
-          (shepherd--title-handle-reply agent id message))))))
+(defun shepherd--worker-handle-line (worker line &optional handle-message)
+  "Dispatch one JSON LINE from WORKER.
+HANDLE-MESSAGE returns non-nil for a request it has answered."
+  (when-let* ((message (condition-case nil
+                           (json-parse-string line :object-type 'alist
+                                                  :null-object :null
+                                                  :false-object :false)
+                         (json-error nil)))
+              ((listp message)))
+    (if (assq 'method message)
+        (unless (and handle-message (funcall handle-message worker message))
+          (when-let* ((id (assq 'id message)))
+            (shepherd--send-raw
+             worker `((jsonrpc . "2.0") (id . ,(cdr id))
+                      (error . ((code . -32601) (message . "Method not found")))))))
+      (when-let* ((id (alist-get 'id message))
+                  (entry (gethash id (shepherd-session-pending worker))))
+        (remhash id (shepherd-session-pending worker))
+        (funcall (cdr entry) message)))))
 
 (defun shepherd--title-handle-message (agent message)
   "Handle agent request MESSAGE from title AGENT.
@@ -2343,13 +2539,6 @@ has no business asking is not something to do silently."
        agent `((jsonrpc . "2.0")
                (id . ,id)
                (result . ((outcome . ((outcome . "cancelled"))))))))))
-
-(defun shepherd--title-handle-reply (agent id message)
-  "Handle a reply to request ID from title AGENT."
-  (let ((entry (gethash id (shepherd-session-pending agent))))
-    (when entry
-      (remhash id (shepherd-session-pending agent))
-      (funcall (cdr entry) message))))
 
 (defun shepherd--title-finish (agent)
   "Apply title AGENT's answer and release only this naming run's resources.
@@ -2404,8 +2593,7 @@ repeated calls never delete the workspace or session store a second time."
                        '(starting idle busy)))
         (setf (shepherd-session-title target) title
               (shepherd-session-title-source target) 'generated)
-        (puthash (shepherd-session-id target) title shepherd--renamed)
-        (shepherd--save-names)
+        (shepherd--save-session-name target title)
         (shepherd--notify target)))))
 
 (defun shepherd--normalize-title (text)
@@ -2555,7 +2743,7 @@ thing the user asked is the next best name, and it is already in the file."
         (and (stringp title) (not (string-empty-p title)) title)))))
 
 (defun shepherd-stored-title (session-id)
-  "Return a display name for SESSION-ID from the agent's store, or nil.
+  "Return a display name for SESSION-ID from omp's store, or nil.
 Prefers the `title' record omp wrote, and falls back to the first user
 message.  Only the head of the file is read: the record is its first line,
 and these files run to tens of megabytes.
@@ -2567,21 +2755,44 @@ column of ids."
     (or (shepherd--title-record file)
         (shepherd--first-prompt-title file))))
 
-(defun shepherd--apply-stored-title (session session-id)
-  "Set SESSION's title from SESSION-ID's stored record, if it has one.
-Does nothing when a protected local name outranks the agent."
-  (when-let* ((title (shepherd-stored-title session-id)))
-    (unless (shepherd-session-user-titled session)
+(defun shepherd--usable-agent-title (title)
+  "Return TITLE when it is a nonblank string."
+  (and (stringp title) (not (string-blank-p title)) title))
+
+(defun shepherd--note-agent-title (session title)
+  "Record the agent's TITLE for SESSION; return non-nil if its display changed.
+Retain the agent's title under a local override so clearing it restores the
+agent's latest title.  A null update only clears a title from the agent."
+  (let ((title (shepherd--usable-agent-title title))
+        (source (shepherd-session-title-source session))
+        (old (shepherd-session-title session)))
+    (setf (shepherd-session-agent-title session) title)
+    (when-let* ((entry (shepherd--recorded-find-session session)))
+      (setf (plist-get entry :agent-title) title
+            (plist-get entry :title)
+            (or (gethash (shepherd--session-name-key session) shepherd--renamed) title "")))
+    (when (and (not (shepherd-session-user-titled session))
+               (not (eq source 'generated))
+               (or title (eq source 'stored)))
       (setf (shepherd-session-title session) title
-            (shepherd-session-title-source session) 'stored))))
+            (shepherd-session-title-source session) (and title 'stored))
+      (not (equal old title)))))
+
+(defun shepherd--apply-stored-title (session session-id)
+  "Read omp's title for SESSION-ID when SESSION has no better title."
+  (unless (or (shepherd-session-agent-command session)
+              (shepherd-session-user-titled session)
+              (shepherd-session-agent-title session))
+    (when-let* ((title (shepherd-stored-title session-id)))
+      (shepherd--note-agent-title session title))))
 
 (defcustom shepherd-names-file
   (expand-file-name "shepherd-names.el" user-emacs-directory)
   "File where manual and generated session names are saved.
-omp's store is the agent's, so local names are kept here rather than
-rewriting its transcripts.  Both explicit renames and generated names
-survive Emacs exiting.  The file maps session IDs to names without storing
-their origin; restored names override agent titles until explicitly cleared."
+Local names survive Emacs exiting without modifying the agent's store.
+Names are independent for each agent command; the file does not store the
+command or whether a name was written manually or generated by Shepherd.
+Restored names override agent titles until explicitly cleared."
   :type 'file)
 
 (defun shepherd--load-names ()
@@ -2591,8 +2802,11 @@ their origin; restored names override agent titles until explicitly cleared."
         (with-temp-buffer
           (insert-file-contents shepherd-names-file)
           (dolist (pair (read (current-buffer)))
-            (when (and (consp pair) (stringp (car pair)) (stringp (cdr pair)))
-              (puthash (car pair) (cdr pair) shepherd--renamed))))
+            (when (and (consp pair) (stringp (cdr pair)))
+              (let ((key (car pair)))
+                (when (or (stringp key)
+                          (and (consp key) (stringp (car key)) (stringp (cdr key))))
+                  (puthash key (cdr pair) shepherd--renamed))))))
       (error
        ;; A damaged file costs the names, not the client; saying so once is
        ;; better than signalling from `require'.
@@ -2606,8 +2820,16 @@ their origin; restored names override agent titles until explicitly cleared."
   (condition-case err
       (with-temp-file shepherd-names-file
         (let (pairs)
-          (maphash (lambda (id name) (push (cons id name) pairs)) shepherd--renamed)
-          (prin1 (seq-sort (lambda (a b) (string< (car a) (car b))) pairs)
+          (maphash (lambda (key name) (push (cons key name) pairs)) shepherd--renamed)
+          (prin1 (sort pairs
+                       (lambda (a b)
+                         (let* ((key-a (car a)) (key-b (car b))
+                                (scope-a (or (car-safe key-a) ""))
+                                (scope-b (or (car-safe key-b) "")))
+                           (if (equal scope-a scope-b)
+                               (string< (or (cdr-safe key-a) key-a)
+                                        (or (cdr-safe key-b) key-b))
+                             (string< scope-a scope-b)))))
                  (current-buffer))
           (insert "\n")))
     (error
@@ -2618,6 +2840,15 @@ their origin; restored names override agent titles until explicitly cleared."
 
 (shepherd--load-names)
 
+(defun shepherd--save-session-name (session name)
+  "Persist local NAME for SESSION, or remove its saved name if nil."
+  (let ((key (shepherd--session-name-key session)))
+    (if name (puthash key name shepherd--renamed)
+      (remhash key shepherd--renamed)))
+  (shepherd--save-names)
+  (when-let* ((entry (shepherd--recorded-find-session session)))
+    (setf (plist-get entry :title) (or name (plist-get entry :agent-title) ""))))
+
 (defun shepherd-rename-session (session name)
   "Name SESSION NAME, which outranks the agent's automatic title."
   (interactive
@@ -2625,26 +2856,28 @@ their origin; restored names override agent titles until explicitly cleared."
      (list session
            (read-string "Session name: "
                         (or (shepherd-session-title session) "")))))
-  (if (string-empty-p (string-trim name))
-      ;; Clearing the name returns the session to the agent's own title.
-      (progn
-        (setf (shepherd-session-user-titled session) nil)
-        (remhash (shepherd-session-id session) shepherd--renamed)
-        (setf (shepherd-session-title session) nil
-            (shepherd-session-title-source session) nil)
-        (shepherd--apply-stored-title session (shepherd-session-id session)))
-    (let ((trimmed (string-trim name)))
-      (setf (shepherd-session-title session) trimmed
+  (unless (shepherd-session-id session)
+    (user-error "Session is still initializing; wait until it is ready to rename"))
+  (let ((name (string-trim name)))
+    (if (string-empty-p name)
+        (progn
+          (setf (shepherd-session-user-titled session) nil
+                (shepherd-session-title session) nil
+                (shepherd-session-title-source session) nil)
+          (if-let* ((title (shepherd-session-agent-title session)))
+              (shepherd--note-agent-title session title)
+            (shepherd--apply-stored-title session (shepherd-session-id session)))
+          (shepherd--save-session-name session nil))
+      (setf (shepherd-session-title session) name
             (shepherd-session-title-source session) 'user
             (shepherd-session-user-titled session) t)
-      (puthash (shepherd-session-id session) trimmed shepherd--renamed)))
-  (shepherd--save-names)
+      (shepherd--save-session-name session name)))
   (shepherd--notify session)
   (shepherd-session-title session))
 
 (defun shepherd--restore-rename (session)
   "Apply the saved local name for SESSION."
-  (when-let* ((name (gethash (shepherd-session-id session) shepherd--renamed)))
+  (when-let* ((name (gethash (shepherd--session-name-key session) shepherd--renamed)))
     (setf (shepherd-session-title session) name
           (shepherd-session-title-source session) 'user
           (shepherd-session-user-titled session) t)))
@@ -2658,76 +2891,84 @@ a misbehaving binary and stays short enough to sit behind a completion
 prompt.")
 
 (defcustom shepherd-delete-timeout 60
-  "Seconds allowed for each phase of native session deletion.
-Preparation and native execution/verification each share one deadline.
-Preparation can be cancelled with C-g; after the native delete request,
-quitting is deferred until verification and local cleanup finish.
+  "Seconds allowed for each phase of session deletion.
+Preparation and execution each have their own deadline.  Preparation can
+be cancelled with C-g; after the delete request, quitting is deferred
+until the result and local cleanup are handled.
 This does not change `shepherd-list-timeout' for completion inventory."
   :type 'number
   :group 'shepherd)
 
-(defun shepherd-agent-sessions (&optional timeout)
-  "Ask the agent for every session it has stored, as a list of plists.
-Uses a throwaway `omp acp' process: the list lives in omp's own store, so
-asking it is the only way to see sessions started outside Emacs.  The
-exchange is synchronous, since the caller is a completion table and
-cannot wait on a callback.
-
-Both requests are written up front; omp handles them in order, so there
-is no need to wait for the initialize reply before asking for the list."
-  (let* ((timeout (or timeout shepherd-list-timeout))
-         (buffer (generate-new-buffer " *shepherd-list*"))
-         (result nil)
-         process)
-    (setq process
-          (make-process
-           :name "shepherd-list"
-           :buffer buffer
-           :command (append (list (shepherd-executable) "acp"
-                                  "--approval-mode" "always-ask")
-                            shepherd-extra-arguments)
-           :coding 'utf-8-unix
-           :noquery t
-           :connection-type 'pipe
-           :filter (lambda (_proc chunk)
-                     (setq result
-                           (shepherd--consume-list-chunk buffer chunk result)))))
+(defun shepherd--call-with-worker (command callback)
+  "Call CALLBACK with a short-lived ACP worker running COMMAND."
+  (let* ((launch-directory (shepherd--agent-launch-directory command))
+         (worker (shepherd-session--create :cwd launch-directory :agent-command command))
+         (stderr (make-pipe-process :name "shepherd-worker-stderr" :noquery t :filter #'ignore)))
     (unwind-protect
         (progn
-          (shepherd--send-to-process
-           process (list (cons 'jsonrpc "2.0") (cons 'id 1)
-                         (cons 'method "initialize")
-                         (cons 'params
-                               (list (cons 'protocolVersion shepherd--protocol-version)
-                                     (cons 'clientInfo
-                                           (list (cons 'name "shepherd")
-                                                 (cons 'version "0.1.0")))))))
-          (shepherd--send-to-process
-           process (list (cons 'jsonrpc "2.0") (cons 'id 2)
-                         (cons 'method "session/list") (cons 'params nil)))
-          (let ((deadline (+ (float-time) timeout)))
-            (while (and (null result) (< (float-time) deadline)
-                        (process-live-p process))
-              (accept-process-output process 0.05))))
-      (when (process-live-p process) (delete-process process))
-      (kill-buffer buffer))
-    (shepherd--drop-naming-sessions result)))
+          (let ((default-directory launch-directory))
+            (setf (shepherd-session-process worker)
+                  (make-process :name "shepherd-worker"
+                                :command (shepherd--agent-argv command 'always-ask)
+                                :coding 'utf-8-unix :noquery t :connection-type 'pipe
+                                :filter (shepherd--worker-filter worker) :sentinel #'ignore
+                                :stderr stderr)))
+          (funcall callback worker))
+      (when-let* ((process (shepherd-session-process worker)))
+        (when (process-live-p process) (delete-process process)))
+      (when (process-live-p stderr) (delete-process stderr)))))
 
-(defun shepherd--naming-session-p (session)
-  "Return non-nil when SESSION was started to generate a title.
-omp persists a session per `session/new' whatever the flags say --
-`--no-session' has no effect over ACP -- so a naming run otherwise leaves a
-row in the list, titled after the scaffolding sentence rather than after
-anything the user typed.  The directory it ran in is the one reliable mark:
-it is under `temporary-file-directory' and named with this prefix, and
-nothing else starts a session there."
-  (let ((cwd (or (plist-get session :cwd) "")))
-    (and (string-match-p (concat "/" shepherd--title-workdir-prefix) cwd)
-         (string-prefix-p (expand-file-name temporary-file-directory) cwd))))
+(defun shepherd--worker-initialize-params ()
+  "Return initialize params for workers without client capabilities."
+  `((protocolVersion . ,shepherd--protocol-version)
+    (clientCapabilities . ,(make-hash-table))
+    (clientInfo . ((name . "shepherd") (version . "0.1.0")))))
 
-(defun shepherd--drop-naming-sessions (sessions)
-  "Return SESSIONS without any that exist only to have generated a title."
-  (cl-remove-if #'shepherd--naming-session-p sessions))
+(defun shepherd--initialize-worker (worker deadline)
+  "Initialize WORKER before DEADLINE and return its session capabilities."
+  (let* ((result (shepherd--request-sync
+                  worker "initialize" (shepherd--worker-initialize-params) deadline))
+         (version (alist-get 'protocolVersion result))
+         (agent (alist-get 'agentCapabilities result))
+         (session (and (listp agent) (alist-get 'sessionCapabilities agent))))
+    (unless (equal version shepherd--protocol-version)
+      (error "Unsupported ACP protocol version: %s" version))
+    (when (listp session) session)))
+
+(defun shepherd--worker-supports-p (capabilities method)
+  "Return non-nil if CAPABILITIES advertises METHOD with a JSON object."
+  ;; {} is read as nil; an absent key or explicit JSON null is not support.
+  (when-let* ((capability (assq method capabilities)))
+    (listp (cdr capability))))
+
+(defun shepherd-agent-sessions (&optional timeout)
+  "Return all stored sessions of the configured agent as a list of plists.
+Use one TIMEOUT for initialization and all pages.  An agent without
+`session/list' support has no discoverable sessions."
+  (shepherd--agent-sessions (shepherd--snapshot-agent-command) timeout))
+
+(defun shepherd--agent-sessions (command &optional timeout)
+  "Fetch stored sessions for the captured COMMAND before TIMEOUT seconds."
+  (let ((deadline (+ (float-time) (or timeout shepherd-list-timeout))))
+    (shepherd--call-with-worker
+     command
+     (lambda (worker)
+       (when (shepherd--worker-supports-p (shepherd--initialize-worker worker deadline) 'list)
+         (let ((scope (shepherd--name-scope command)) cursor entries)
+           (while (let ((page (shepherd--request-list-page worker cursor deadline)))
+                    (seq-doseq (entry (alist-get 'sessions page))
+                      (unless (and (not command) (shepherd--naming-cwd-p (alist-get 'cwd entry)))
+                        (push (shepherd--recorded-entry entry command scope) entries)))
+                    (setq cursor (shepherd--list-next-cursor page))))
+           (nreverse entries)))))))
+
+(defun shepherd--naming-cwd-p (cwd)
+  "Return non-nil when CWD was a temporary workspace for generating a title.
+omp persists a session per `session/new' whatever the flags say, so its
+inventory can include title workers that did not finish cleaning up."
+  (and (stringp cwd)
+       (string-match-p (concat "/" shepherd--title-workdir-prefix) cwd)
+       (string-prefix-p (expand-file-name temporary-file-directory) cwd)))
 
 (defun shepherd--naming-store-owned-p (directory workdir)
   "Return non-nil if DIRECTORY contains only sessions from owned WORKDIR.
@@ -2800,62 +3041,21 @@ Unknown or unrelated artifacts are retained rather than risking data loss."
         (setq remaining (1- remaining))
         (accept-process-output nil 0.1)))))
 
-(defun shepherd--consume-list-chunk (buffer chunk result)
-  "Parse CHUNK from BUFFER into RESULT, returning the new session list.
-
-Consume only text up to the last newline.  A `^.*$' walk also matches at
-`point-max', so it would treat an unterminated trailing line -- a reply
-split across reads, and a 50-session list is far over one read -- as a
-complete message and delete it, losing the reply entirely."
-  (with-current-buffer buffer
-    (let ((inhibit-read-only t))
-      (save-excursion
-        (goto-char (point-max))
-        (insert chunk))
-      (goto-char (point-min))
-      (let ((complete (save-excursion
-                        (goto-char (point-max))
-                        (when (search-backward "\n" nil t)
-                          (1+ (point))))))
-        (when complete
-          (while (< (point) complete)
-            (let ((line (buffer-substring-no-properties
-                         (point) (line-end-position))))
-              (forward-line 1)
-              (unless (string-empty-p (string-trim line))
-                (setq result (shepherd--collect-list-line line result)))))
-          (delete-region (point-min) complete))))
-    result))
-
-(defun shepherd--collect-list-line (line result)
-  "Return sessions parsed from LINE, or RESULT unchanged.
-Only the `session/list' reply carries a sessions array, so every other
-line is ignored.
-
-The reply has no titles, so each entry's title is read from the agent's
-transcript file.  A rename made in this Emacs wins over both, since it is
-the only name the user chose."
-  (let ((message (condition-case nil
-                     (json-parse-string line :object-type 'alist
-                                        :null-object nil
-                                        :false-object nil)
-                   (error nil))))
-    (if-let* ((sessions (alist-get 'sessions (alist-get 'result message))))
-        ;; JSON arrays parse as vectors, so convert before walking.
-        (mapcar (lambda (entry)
-                  (let ((id (alist-get 'sessionId entry)))
-                    (list :id id
-                          :cwd (alist-get 'cwd entry)
-                          :title (or (gethash id shepherd--renamed)
-                                     (shepherd-stored-title id)
-                                     "")
-                          :local nil
-                          :updated (shepherd--parse-timestamp
-                                    (alist-get 'updatedAt entry))
-                          :count (alist-get 'messageCount
-                                            (alist-get '_meta entry)))))
-                (append sessions nil))
-      result)))
+(defun shepherd--recorded-entry (entry command scope)
+  "Convert ACP session ENTRY from COMMAND in local name SCOPE to a plist."
+  (let* ((id (alist-get 'sessionId entry))
+         (local-name (gethash (shepherd--name-key scope id) shepherd--renamed))
+         (title (or (shepherd--usable-agent-title (alist-get 'title entry))
+                    (unless (or command local-name) (shepherd-stored-title id))))
+         (meta (unless command (alist-get '_meta entry))))
+    (list :id id
+          :agent-command command
+          :cwd (alist-get 'cwd entry)
+          :agent-title title
+          :title (or local-name title "")
+          :local nil
+          :updated (shepherd--parse-timestamp (alist-get 'updatedAt entry))
+          :count (when (listp meta) (alist-get 'messageCount meta)))))
 
 (defun shepherd--parse-timestamp (stamp)
   "Turn an ISO8601 STAMP into a float time, or 0 when unparsable."
@@ -2865,14 +3065,9 @@ the only name the user chose."
         (error 0))
     0))
 
-(defun shepherd--send-to-process (process object)
-  "Write OBJECT to PROCESS as one JSON line."
-  (when (process-live-p process)
-    (process-send-string process (concat (json-serialize object) "\n"))))
-
 (defvar shepherd--recorded-cache nil
-  "Cached session list, so one command spawns at most one agent process.
-Bound to nil by the command that needs the list.")
+  "Alist mapping agent commands to (STAMP . ENTRIES) inventory snapshots.
+A snapshot with no entries represents a successful empty inventory.")
 
 (defcustom shepherd-recorded-cache-seconds 30
   "How long a fetched session list stays usable.
@@ -2881,42 +3076,51 @@ cannot repeat it; but the list must also reflect a session started since,
 which is why this expires rather than living for the Emacs session."
   :type 'number)
 
-(defvar shepherd--recorded-stamp 0
-  "Float time the cached session list was fetched.")
+(defun shepherd--recorded-snapshot (command)
+  "Return the cached inventory snapshot for COMMAND, if any."
+  (cdr (assoc command shepherd--recorded-cache)))
+
+(defun shepherd--recorded-find-session (session)
+  "Return SESSION's cached inventory entry, if any."
+  (cl-find (shepherd-session-id session)
+           (cdr (shepherd--recorded-snapshot (shepherd-session-agent-command session)))
+           :key (lambda (entry) (plist-get entry :id)) :test #'equal))
+
+(defun shepherd--recorded-last ()
+  "Return the configured agent's last cached entries, regardless of age.
+Never fetches: callers on a redisplay path must not spawn a process."
+  (cdr (shepherd--recorded-snapshot shepherd-agent-command)))
+
+(defun shepherd--recorded-fetched-p ()
+  "Return non-nil if the configured agent's inventory has been fetched."
+  (and (shepherd--recorded-snapshot shepherd-agent-command) t))
 
 (defun shepherd--recorded-cached ()
-  "Return the cached session list if it is still fresh, else nil.
-Never fetches: callers on a redisplay path must not spawn a process."
-  (and shepherd--recorded-cache
-       (< (- (float-time) shepherd--recorded-stamp)
-          shepherd-recorded-cache-seconds)
-       shepherd--recorded-cache))
+  "Return the configured agent's fresh inventory snapshot, or nil."
+  (let ((snapshot (shepherd--recorded-snapshot shepherd-agent-command)))
+    (when (and snapshot (< (- (float-time) (car snapshot)) shepherd-recorded-cache-seconds))
+      snapshot)))
 
 (defun shepherd-recorded (&optional refresh)
-  "Return the agent's stored sessions, newest first.
-omp owns the transcripts and reports them over `session/list', so that is
-the only source: a second, Emacs-side record would drift, keep offering
-sessions deleted from omp's store, and overwrite the agent's timestamps.
-Pass REFRESH to bypass the cache."
-  (if (and (not refresh) (shepherd--recorded-cached))
-      shepherd--recorded-cache
-    (setq shepherd--recorded-cache
-          (condition-case err
-              (sort (shepherd-agent-sessions)
-                    (lambda (a b)
-                      (> (or (plist-get a :updated) 0)
-                         (or (plist-get b :updated) 0))))
-            (error
-             (message "shepherd: could not list the agent's sessions: %s"
-                      (cadr err))
-             nil))
-          shepherd--recorded-stamp (float-time))
-    shepherd--recorded-cache))
+  "Return the configured agent's stored sessions, newest first.
+Pass REFRESH to bypass the cache.  A failed refresh retains the last list."
+  (if-let* ((snapshot (and (not refresh) (shepherd--recorded-cached))))
+      (cdr snapshot)
+    (let ((command (shepherd--snapshot-agent-command)))
+      (condition-case err
+          (let ((entries (sort (shepherd--agent-sessions command)
+                               (lambda (a b) (> (plist-get a :updated) (plist-get b :updated))))))
+            (setf (alist-get command shepherd--recorded-cache nil nil #'equal)
+                  (cons (float-time) entries))
+            entries)
+        (error
+         (message "shepherd: could not list the agent's sessions: %s" (error-message-string err))
+         (cdr (shepherd--recorded-snapshot command)))))))
 
-(defun shepherd--request-sync (session method params deadline)
+(defun shepherd--request-sync (session method params deadline &optional ignore-error-code)
   "Request METHOD with PARAMS from SESSION and return its result.
-Fail when the absolute DEADLINE expires.  RPC errors,
-process exits and missing replies are failures, never empty results."
+Fail on RPC errors, process exits or missing replies by absolute DEADLINE.
+When IGNORE-ERROR-CODE is supplied, treat that RPC error as an empty result."
   (let (reply)
     (when (<= deadline (float-time))
       (error "%s failed: deadline expired before sending" method))
@@ -2928,11 +3132,29 @@ process exits and missing replies are failures, never empty results."
     (unless reply
       (error "%s failed: %s" method
              (or (shepherd-session-last-error session) "no reply before timeout")))
-    (when-let* ((failure (alist-get 'error reply)))
-      (error "%s failed: %s" method
-             (or (alist-get 'details (alist-get 'data failure))
-                 (alist-get 'message failure) failure)))
-    (alist-get 'result reply)))
+    (if-let* ((failure (alist-get 'error reply)))
+        (unless (and ignore-error-code (eql ignore-error-code (alist-get 'code failure)))
+          (let ((data (alist-get 'data failure)))
+            (error "%s failed: %s" method
+                   (or (and (listp data) (alist-get 'details data))
+                       (alist-get 'message failure) failure))))
+      (unless (assq 'result reply)
+        (error "%s failed: missing result" method))
+      (alist-get 'result reply))))
+
+(defun shepherd--request-list-page (worker cursor deadline)
+  "Read WORKER's next session list page for CURSOR before DEADLINE."
+  (let ((page (shepherd--request-sync worker "session/list"
+                                      (if cursor `((cursor . ,cursor)) (make-hash-table))
+                                      deadline)))
+    (unless (vectorp (alist-get 'sessions page))
+      (error "Agent returned no stored-session inventory"))
+    page))
+
+(defun shepherd--list-next-cursor (page)
+  "Return PAGE's next opaque cursor, or nil at the end of the list."
+  (let ((cursor (alist-get 'nextCursor page)))
+    (when (stringp cursor) cursor)))
 
 (defun shepherd--session-listed-p (worker session-id deadline)
   "Return non-nil if WORKER's stored inventory contains SESSION-ID.
@@ -2941,27 +3163,24 @@ Check every page by DEADLINE: absence on the first is not proof of deletion."
     (catch 'found
       (while
           (progn
-            (setq page (shepherd--request-sync
-                        worker "session/list" (when cursor `((cursor . ,cursor))) deadline))
-            (unless (assq 'sessions page)
-              (error "omp returned no stored-session inventory"))
+            (setq page (shepherd--request-list-page worker cursor deadline))
             (when (cl-find session-id (alist-get 'sessions page)
                            :key (lambda (entry) (alist-get 'sessionId entry))
                            :test #'equal)
               (throw 'found t))
-            (setq cursor (alist-get 'nextCursor page))))
+            (setq cursor (shepherd--list-next-cursor page))))
       nil)))
 
 (defun shepherd--delete-stored-session (session-id directory)
   "Delete SESSION-ID in DIRECTORY through omp's own storage lifecycle.
-ACP v1 has no delete RPC.  Its native slash command closes the writer and
-removes artifacts and backups without unlinking persistent lock sidecars.
+Its native slash command closes the writer and removes artifacts and
+backups without unlinking persistent lock sidecars.
 Both failed and successful commands return `end_turn', so require the
 native success acknowledgement as well as disappearance from the inventory."
   (let* ((default-directory temporary-file-directory)
          (deadline (+ (float-time) shepherd-delete-timeout))
          (worker (shepherd-session--create :id session-id :cwd directory
-                                           :approval 'always-ask)))
+                                           :agent-command nil :approval 'always-ask)))
     (unwind-protect
         (progn
           (let ((shepherd-emacs-access nil))
@@ -2970,12 +3189,7 @@ native success acknowledgement as well as disappearance from the inventory."
           ;; from the native send through verification and all local cleanup.
           (let ((inhibit-quit nil))
             (shepherd--request-sync
-             worker "initialize"
-             `((protocolVersion . ,shepherd--protocol-version)
-               (clientInfo . ((name . "shepherd") (version . "0.1.0"))))
-             deadline)
-            ;; Unsupported custom stores must not look successfully deleted
-            ;; merely because their inventory is empty.
+             worker "initialize" (shepherd--worker-initialize-params) deadline)
             (unless (shepherd--session-listed-p worker session-id deadline)
               (error "Session %s is not in omp's current store" session-id))
             (shepherd--request-sync
@@ -3022,31 +3236,71 @@ native success acknowledgement as well as disappearance from the inventory."
         (setf (shepherd-session-settle-timer worker) nil))
       (shepherd-stop worker))))
 
-(defun shepherd--delete-session-data (session-id directory)
-  "Stop owned attachments and permanently delete SESSION-ID in DIRECTORY.
-Forget local names and cached inventory only after native deletion succeeds.
-If deletion fails, stopped transcripts remain available for recovery."
+(defun shepherd--confirm-session-deletion (confirm)
+  "Run optional CONFIRM callback, allowing C-g before deletion starts."
+  (let ((inhibit-quit nil))
+    (or (not confirm) (funcall confirm))))
+
+(defun shepherd--delete-acp-session (session-id command confirm)
+  "Remove SESSION-ID from COMMAND's history via ACP after optional CONFIRM."
+  (shepherd--call-with-worker
+   command
+   (lambda (worker)
+     (let ((confirmed
+            (let ((inhibit-quit nil)
+                  (deadline (+ (float-time) shepherd-delete-timeout)))
+              (unless (shepherd--worker-supports-p (shepherd--initialize-worker worker deadline) 'delete)
+                (user-error "This ACP agent does not support deleting sessions"))
+              (shepherd--confirm-session-deletion confirm))))
+       (when confirmed
+         ;; ACP defines -32002 (already absent) as successful deletion.
+         (let ((result (shepherd--request-sync
+                        worker "session/delete" `((sessionId . ,session-id))
+                        (+ (float-time) shepherd-delete-timeout) -32002)))
+           (unless (listp result)
+             (error "session/delete failed: invalid result")))
+         t)))))
+
+(defun shepherd--stop-session-attachments (session-id command)
+  "Stop local sessions matching SESSION-ID and COMMAND."
+  (dolist (session (copy-sequence shepherd--sessions))
+    (when (and (equal (shepherd-session-agent-command session) command)
+               (equal (shepherd-session-id session) session-id))
+      (shepherd-stop session)))
+  (unless command
+    (maphash (lambda (agent target)
+               (when (equal (shepherd-session-id target) session-id)
+                 ;; A previously stopped omp target can still have a title worker.
+                 (setf (shepherd-session-status target) 'stopped)
+                 (shepherd--title-finish agent)))
+             shepherd--title-targets)))
+
+(defun shepherd--delete-session-data (session-id directory agent-command &optional confirm)
+  "Delete SESSION-ID in DIRECTORY from the history for AGENT-COMMAND.
+When supplied, call CONFIRM before deleting and return nil if it declines.
+For custom agents, negotiate support before confirming and leave live
+sessions untouched until the agent reports success.  Native omp deletion
+requires stopping writers first.  Both forget local data only on success."
   (unless (and (stringp session-id) (not (string-empty-p session-id)))
     (user-error "Session is still initializing; wait until it is ready"))
-  (dolist (session (copy-sequence shepherd--sessions))
-    (when (equal (shepherd-session-id session) session-id)
-      (shepherd-stop session)))
-  (maphash (lambda (agent target)
-             (when (equal (shepherd-session-id target) session-id)
-               ;; A previously stopped target can still have a naming run.
-               (setf (shepherd-session-status target) 'stopped)
-               (shepherd--title-finish agent)))
-           shepherd--title-targets)
-  (shepherd--delete-stored-session session-id directory)
-  (setq shepherd--recorded-cache
-        (cl-remove-if (lambda (entry) (equal (plist-get entry :id) session-id))
-                      shepherd--recorded-cache)
-        shepherd--session-file-cache nil
-        shepherd--session-file-stamp 0)
-  (when (gethash session-id shepherd--renamed)
-    (remhash session-id shepherd--renamed)
-    (shepherd--save-names))
-  t)
+  (let ((inhibit-quit t))
+    (when (if agent-command
+              (shepherd--delete-acp-session session-id agent-command confirm)
+            (when (shepherd--confirm-session-deletion confirm)
+              (shepherd--stop-session-attachments session-id nil)
+              (shepherd--delete-stored-session session-id directory)))
+      (if agent-command
+          (shepherd--stop-session-attachments session-id agent-command)
+        (setq shepherd--session-file-cache nil
+              shepherd--session-file-stamp 0))
+      (when-let* ((snapshot (shepherd--recorded-snapshot agent-command)))
+        (setcdr snapshot (cl-remove session-id (cdr snapshot)
+                                    :key (lambda (entry) (plist-get entry :id)) :test #'equal)))
+      (let ((key (shepherd--name-key (shepherd--name-scope agent-command) session-id)))
+        (when (gethash key shepherd--renamed)
+          (remhash key shepherd--renamed)
+          (shepherd--save-names)))
+      t)))
 
 (provide 'shepherd-core)
 ;;; shepherd-core.el ends here

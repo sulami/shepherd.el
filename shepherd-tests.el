@@ -3,6 +3,7 @@
 
 (require 'ert)
 (require 'shepherd)
+(require 'shepherd-inventory-tests)
 (require 'shepherd-question-tests)
 (require 'markdown-mode)
 (require 'server)
@@ -29,10 +30,9 @@
           (list (shepherd-session--create
                  :id "live-session" :cwd temporary-file-directory :title "Live"
                  :status 'idle :last-activity now)))
-         (shepherd--recorded-cache (list stored))
-         (shepherd--recorded-stamp now)
+         (shepherd--recorded-cache (list (list nil now stored)))
          (shepherd-recorded-cache-seconds 60))
-    (cl-letf (((symbol-function 'shepherd-agent-sessions)
+    (cl-letf (((symbol-function 'shepherd--agent-sessions)
                (lambda (&rest _) (error "Redraw must not fetch history"))))
       (with-temp-buffer
         (shepherd-list-mode)
@@ -42,7 +42,7 @@
                              (oref group children)
                              :key (lambda (section) (oref section type)))))
           (goto-char (oref row start))
-          (setq shepherd--recorded-stamp (- now 120))
+          (setcar (shepherd--recorded-snapshot nil) (- now 120))
           (should-not (shepherd--recorded-cached))
           (shepherd-list--refresh)
           (should (equal (magit-section-ident-value (magit-current-section))
@@ -906,7 +906,7 @@ out of the temp buffer into every markdown buffer in the session."
                                           (content . ((type . "text")
                                                       (text . "Fix S3 retry")))))))))))
       (puthash agent target shepherd--title-targets)
-      (shepherd--title-handle-line agent line)
+      (shepherd--worker-handle-line agent line #'shepherd--title-handle-message)
       (shepherd--apply-generated-title agent)
       (should (equal (shepherd-session-label target) "Fix S3 retry")))))
 
@@ -932,7 +932,7 @@ out of the temp buffer into every markdown buffer in the session."
                                             (content . ((type . "text")
                                                         (text . "Generated")))))))))))
         (puthash agent target shepherd--title-targets)
-        (shepherd--title-handle-line agent line)
+        (shepherd--worker-handle-line agent line #'shepherd--title-handle-message)
         (shepherd--apply-generated-title agent)
         (should (equal (shepherd-session-label target) expected))))
     (let* ((agent (shepherd-session--create :cwd temporary-file-directory :status 'starting))
@@ -947,7 +947,7 @@ out of the temp buffer into every markdown buffer in the session."
                                           (content . ((type . "text")
                                                       (text . "Generated")))))))))))
       (puthash agent target shepherd--title-targets)
-      (shepherd--title-handle-line agent line)
+      (shepherd--worker-handle-line agent line #'shepherd--title-handle-message)
       (shepherd--apply-generated-title agent)
       (should (equal (shepherd-session-label target) "leftover")))))
 
@@ -1073,6 +1073,422 @@ out of the temp buffer into every markdown buffer in the session."
    session (concat (json-serialize
                     (append `((jsonrpc . "2.0") (id . ,(alist-get 'id request))) reply))
                    "\n")))
+
+(defmacro shepherd-tests--with-acp-agent (&rest body)
+  "Run BODY with a fresh custom session and capture its serialized ACP writes."
+  (declare (indent 0) (debug t))
+  `(let ((session (shepherd-session--create
+                   :cwd temporary-file-directory :agent-command '("other-acp")))
+         (shepherd--sessions nil)
+         (shepherd-mcp-servers nil)
+         (shepherd--mcp-file-servers nil)
+         (shepherd-generate-titles nil)
+         (shepherd-turn-hook nil)
+         (shepherd-turn-finished-hook nil)
+         messages)
+     (cl-letf (((symbol-function 'shepherd--send-raw)
+                (lambda (_target message)
+                  (push (json-parse-string (json-serialize message) :object-type 'alist)
+                        messages))))
+       ,@body)))
+
+(defun shepherd-tests--acp-update (session session-id update)
+  "Deliver an ACP session notification with SESSION-ID and UPDATE."
+  (shepherd--process-filter
+   session
+   (concat (json-serialize `((jsonrpc . "2.0") (method . "session/update")
+                            (params . ((sessionId . ,session-id) (update . ,update)))))
+           "\n")))
+
+(ert-deftest shepherd-acp-required-methods-are-enough-to-prompt ()
+  (shepherd-tests--with-acp-agent
+    (shepherd--handshake session nil nil)
+    (shepherd-send-prompt session "Queued question")
+    (shepherd-tests--reply session (car messages) '((result . ((protocolVersion . 1)))))
+    (should (equal (alist-get 'method (car messages)) "session/new"))
+    (should (equal (alist-get 'mcpServers (alist-get 'params (car messages))) []))
+    (should-not (assq 'sessionId (alist-get 'params (car messages))))
+    (shepherd-tests--reply session (car messages) '((result . ((sessionId . "opaque")))))
+    (let ((params (alist-get 'params (car messages))))
+      (should (equal (alist-get 'method (car messages)) "session/prompt"))
+      (should (equal (alist-get 'sessionId params) "opaque"))
+      (should (equal (alist-get 'text (aref (alist-get 'prompt params) 0)) "Queued question")))
+    (shepherd-tests--acp-update
+     session "opaque" '((sessionUpdate . "agent_message_chunk")
+                        (content . ((type . "text") (text . "Agent answer")))))
+    (shepherd-tests--reply session (car messages) '((result . ((stopReason . "end_turn")))))
+    (should (eq (shepherd-session-status session) 'idle))
+    (should (equal (shepherd-block-text (car (shepherd-session-blocks session))) "Agent answer"))
+    (should (equal (mapcar (lambda (message) (alist-get 'method message)) (reverse messages))
+                   '("initialize" "session/new" "session/prompt")))))
+
+(ert-deftest shepherd-acp-authentication-retries-original-attach-before-flushing-prompt ()
+  (dolist (method '("session/new" "session/load" "session/resume"))
+    (shepherd-tests--with-acp-agent
+      (let* ((id (unless (equal method "session/new") "saved"))
+             (noninteractive nil)
+             (choices 0)
+             (ready 0))
+        (setf (shepherd-session-id session) id)
+        (shepherd--handshake session (lambda (_) (cl-incf ready)) id method)
+        (shepherd-send-prompt session "Hold until attached")
+        (shepherd-tests--reply
+         session (car messages)
+         '((result . ((protocolVersion . 1)
+                      (agentCapabilities . ((loadSession . t) (sessionCapabilities . ((resume . nil)))))
+                      (authMethods . [((id . "shell") (type . "terminal") (name . "Terminal"))
+                                      ((id . "default") (name . "Agent login"))
+                                      ((id . "typed") (type . "agent") (name . "Agent login"))
+                                      ((id . "unknown") (type . "future") (name . "Future login"))])))))
+        (let ((original (car messages)))
+          (should (equal (alist-get 'method original) method))
+          (cl-letf (((symbol-function 'completing-read)
+                     (lambda (_prompt collection &rest _)
+                       (should (equal (mapcar #'car collection)
+                                      '("Cancel" "Agent login (default)" "Agent login (typed)")))
+                       (cl-incf choices)
+                       "Agent login (typed)")))
+            (shepherd-tests--reply session original
+                                   '((error . ((code . -32000) (message . "Sign in required"))))))
+          (should (equal (alist-get 'method (car messages)) "authenticate"))
+          (should (equal (alist-get 'params (car messages)) '((methodId . "typed"))))
+          (should (eq (shepherd-session-status session) 'starting))
+          (shepherd-tests--reply session (car messages) '((result . nil)))
+          (should (equal (alist-get 'method (car messages)) method))
+          (should (equal (alist-get 'params (car messages)) (alist-get 'params original)))
+          (should (eq (shepherd-session-status session) 'starting))
+          (should (= 0 ready))
+          (shepherd-tests--reply session (car messages)
+                                 (if id '((result . nil)) '((result . ((sessionId . "new")))))))
+        (should (equal (mapcar (lambda (msg) (alist-get 'method msg)) messages)
+                       (list "session/prompt" method "authenticate" method "initialize")))
+        (should (equal (alist-get 'text (aref (alist-get 'prompt (alist-get 'params (car messages))) 0))
+                       "Hold until attached"))
+        (should-not (shepherd-session-queued-steer session))
+        (should (= 1 choices))
+        (should (= 1 ready))))))
+
+(ert-deftest shepherd-acp-authentication-failures-retain-queued-prompt ()
+  (dolist (scenario '(declined quit terminal-only login-error retry-required))
+    (shepherd-tests--with-acp-agent
+      (let* ((noninteractive nil)
+             (required '((error . ((code . -32000) (message . "Sign in required")))))
+             (methods (if (eq scenario 'terminal-only)
+                          '[((id . "shell") (type . "terminal") (name . "Terminal"))]
+                        '[((id . "login") (name . "Login"))]))
+             (asked 0))
+        (shepherd--handshake session nil nil)
+        (shepherd-send-prompt session "Keep this draft")
+        (shepherd-tests--reply session (car messages)
+                               `((result . ((protocolVersion . 1) (authMethods . ,methods)))))
+        (cl-letf (((symbol-function 'completing-read)
+                   (lambda (&rest _)
+                     (cl-incf asked)
+                     (pcase scenario
+                       ('declined "Cancel")
+                       ('quit (signal 'quit nil))
+                       (_ "Login (login)")))))
+          (shepherd-tests--reply session (car messages) required)
+          (pcase scenario
+            ('login-error
+             (shepherd-tests--reply session (car messages)
+                                    '((error . ((code . -32603) (message . "Login failed"))))))
+            ('retry-required
+             (shepherd-tests--reply session (car messages) '((result . nil)))
+             (shepherd-tests--reply session (car messages) required))))
+        (should (eq (shepherd-session-status session) 'error))
+        (should (string-match-p "Sign in using the agent" (shepherd-session-last-error session)))
+        (when (eq scenario 'login-error)
+          (should (string-match-p "Login failed" (shepherd-session-last-error session))))
+        (unless (eq scenario 'login-error)
+          (should (string-match-p "Sign in required" (shepherd-session-last-error session))))
+        (should (hash-table-empty-p (shepherd-session-pending session)))
+        (should (equal (shepherd-session-queued-steer session) "Keep this draft"))
+        (should (= asked (if (eq scenario 'terminal-only) 0 1)))
+        (should (equal (mapcar (lambda (msg) (alist-get 'method msg)) messages)
+                       (pcase scenario
+                         ('retry-required '("session/new" "authenticate" "session/new" "initialize"))
+                         ('login-error '("authenticate" "session/new" "initialize"))
+                         (_ '("session/new" "initialize")))))))))
+
+(ert-deftest shepherd-acp-authentication-does-not-reload-partial-history ()
+  (shepherd-tests--with-acp-agent
+    (let ((noninteractive nil)
+          asked)
+      (setf (shepherd-session-id session) "saved"
+            (shepherd-session-initial-open session) t)
+      (shepherd--handshake session nil "saved" "session/load")
+      (shepherd-tests--reply
+       session (car messages)
+       '((result . ((protocolVersion . 1)
+                    (agentCapabilities . ((loadSession . t)))
+                    (authMethods . [((id . "login") (name . "Login"))])))))
+      (shepherd-tests--acp-update
+       session "saved" '((sessionUpdate . "agent_message_chunk")
+                         (content . ((type . "text") (text . "Partially loaded")))))
+      (let ((load-request (car messages))
+            (history (shepherd-session-blocks session)))
+        (cl-letf (((symbol-function 'completing-read)
+                   (lambda (&rest _) (setq asked t) "Login (login)")))
+          (shepherd-tests--reply session load-request
+                                 '((error . ((code . -32000) (message . "Sign in required"))))))
+        (should-not asked)
+        (should (eq (car messages) load-request))
+        (should (eq (shepherd-session-blocks session) history))
+        (should (eq (shepherd-session-status session) 'error))
+        (should (string-match-p "partial history" (shepherd-session-last-error session)))))))
+
+(ert-deftest shepherd-acp-turn-error-keeps-the-conversation-usable ()
+  (shepherd-tests--with-acp-agent
+    (setf (shepherd-session-id session) "existing" (shepherd-session-status session) 'idle)
+    (shepherd-send-prompt session "First")
+    (shepherd-send-prompt session "Hold this")
+    (shepherd-tests--reply session (car messages) '((error . ((code . -32002) (message . "Missing file")))))
+    (should (eq (shepherd-session-status session) 'idle))
+    (should-not (shepherd-session-queued-steer session))
+    (should (cl-some (lambda (b) (string-match-p "Missing file" (shepherd-block-text b)))
+                     (shepherd-session-blocks session)))
+    (shepherd-send-prompt session "Try again")
+    (should (equal (mapcar (lambda (m) (alist-get 'method m)) messages)
+                   '("session/prompt" "session/prompt")))
+    (should (equal (alist-get 'sessionId (alist-get 'params (car messages))) "existing"))))
+
+
+(ert-deftest shepherd-acp-incompatible-version-does-not-create-session ()
+  (shepherd-tests--with-acp-agent
+    (shepherd--handshake session nil nil)
+    (shepherd-send-prompt session "Hold until ready")
+    (let ((initialize (car messages)))
+      (shepherd-tests--reply session initialize '((result . ((protocolVersion . 2)))))
+      (should (eq (car messages) initialize)))
+    (should (eq (shepherd-session-status session) 'error))
+    (should (string-match-p "Unsupported ACP protocol version: 2"
+                            (shepherd-session-last-error session)))
+    (should (equal (shepherd-session-queued-steer session) "Hold until ready"))))
+
+(ert-deftest shepherd-acp-open-prefers-load-and-falls-back-to-resume ()
+  (dolist (case '((t "session/load") (:false "session/resume")))
+    (shepherd-tests--with-acp-agent
+      (setf (shepherd-session-id session) "saved")
+      (shepherd--handshake session nil "saved" "session/load")
+      (shepherd-tests--reply
+       session (car messages)
+       `((result . ((protocolVersion . 1)
+                    (agentCapabilities . ((loadSession . ,(car case))
+                                          (sessionCapabilities . ((resume . nil)))))))))
+      (should (equal (alist-get 'method (car messages)) (cadr case)))
+      (should (equal (alist-get 'sessionId (alist-get 'params (car messages))) "saved"))
+      (when (equal (cadr case) "session/load")
+        (shepherd-tests--acp-update
+         session "saved" '((sessionUpdate . "agent_message_chunk")
+                           (content . ((type . "text") (text . "Replayed answer"))))))
+      (shepherd-tests--reply session (car messages) '((result . nil)))
+      (should (eq (shepherd-session-status session) 'idle))
+      (should (equal (shepherd-session-id session) "saved"))
+      (let ((block (car (shepherd-session-blocks session))))
+        (if (eq (car case) t)
+            (should (equal (shepherd-block-text block) "Replayed answer"))
+          (should (string-match-p "Reopened without history" (shepherd-block-text block))))))))
+
+(defmacro shepherd-tests--with-stored-acp-open (&rest body)
+  "Run BODY with a custom session opening stored history in a transcript view."
+  (declare (indent 0) (debug t))
+  `(shepherd-tests--with-acp-agent
+     (shepherd-tests--with-names-file
+       (let ((shepherd-agent-command '("other-acp")))
+         (cl-letf (((symbol-function 'shepherd--spawn-process) #'ignore))
+           (setq session (shepherd-start temporary-file-directory nil "saved"))
+           (with-temp-buffer
+             (shepherd-mode)
+             (let ((view (current-buffer)))
+               (setq shepherd--session session)
+               (setf (shepherd-session-buffer session) view)
+               (shepherd-transcript-render session)
+               ,@body)))))))
+
+(ert-deftest shepherd-acp-failed-open-before-replay-retries-load ()
+  (dolist (resume '(nil t))
+    (shepherd-tests--with-stored-acp-open
+      (let* ((capabilities (append '((loadSession . t))
+                                   (when resume '((sessionCapabilities . ((resume . nil)))))))
+             (initialize `((result . ((protocolVersion . 1)
+                                      (agentCapabilities . ,capabilities))))))
+        (shepherd-tests--reply session (car messages) initialize)
+        (should (equal (alist-get 'method (car messages)) "session/load"))
+        (shepherd-rename-session session "Local title")
+        (shepherd-send-prompt session "Held question")
+        (shepherd-tests--deliver-question
+         session "setup" `((mode . "form") (requestId . ,(alist-get 'id (car messages)))
+                           (message . "Load options") (requestedSchema . ((type . "object") (properties)))))
+        (shepherd-tests--acp-update
+         session "saved" '((sessionUpdate . "usage_update") (used . 17)))
+        (shepherd-tests--reply session (car messages) '((error . ((message . "Load rejected")))))
+        (should (eq (shepherd-session-status session) 'error))
+        (shepherd-restart session nil)
+        (shepherd-tests--reply session (car messages) initialize)
+        (should (equal (alist-get 'method (car messages)) "session/load"))
+        (should (equal (alist-get 'sessionId (alist-get 'params (car messages))) "saved"))
+        (should (equal (shepherd-session-queued-steer session) "Held question"))
+        (shepherd-tests--acp-update
+         session "saved" '((sessionUpdate . "agent_message_chunk")
+                           (content . ((type . "text") (text . "Recovered history")))))
+        (shepherd-tests--reply session (car messages) '((result . nil)))
+        (should-not (shepherd-session-tokens session))
+        (should (equal (shepherd-session-label session) "Local title"))
+        (should (eq (shepherd-session-buffer session) view))
+        (with-current-buffer view
+          (should (= (how-many "Recovered history" (point-min) (point-max)) 1))
+          (should (= (how-many "Held question" (point-min) (point-max)) 1)))
+        (let ((prompt (car messages)))
+          (should (equal (alist-get 'method prompt) "session/prompt"))
+          (should (equal (alist-get 'text (aref (alist-get 'prompt (alist-get 'params prompt)) 0))
+                         "Held question"))
+          (shepherd-tests--reply session prompt '((result . ((stopReason . "end_turn")))))
+          (if resume
+              (progn
+                (shepherd-restart session nil)
+                (shepherd-tests--reply session (car messages) initialize)
+                (should (equal (alist-get 'method (car messages)) "session/resume")))
+            (should-error (shepherd-restart session nil) :type 'user-error)
+            (should (eq (car messages) prompt))))))))
+
+(ert-deftest shepherd-acp-failed-open-after-replay-requires-reopening ()
+  (shepherd-tests--with-stored-acp-open
+    (shepherd-tests--reply
+     session (car messages) '((result . ((protocolVersion . 1)
+                                         (agentCapabilities . ((loadSession . t)
+                                                               (sessionCapabilities . ((resume . nil)))))))))
+    (shepherd-tests--acp-update
+     session "saved" '((sessionUpdate . "user_message_chunk")
+                       (content . ((type . "text") (text . "Partial history")))))
+    (shepherd-send-prompt session "Unsent question")
+    (let ((load-request (car messages)))
+      (shepherd-tests--reply session load-request '((error . ((message . "Load interrupted")))))
+      (let ((failure (should-error (shepherd-restart session nil) :type 'user-error)))
+        (should (string-match-p "stop this session and reopen" (error-message-string failure))))
+      (should (eq (car messages) load-request)))
+    (should (eq (shepherd-session-status session) 'error))
+    (should (equal (shepherd-session-queued-steer session) "Unsent question"))
+    (should (eq (shepherd-session-buffer session) view))
+    (with-current-buffer view
+      (should (= (how-many "Partial history" (point-min) (point-max)) 1)))))
+
+(ert-deftest shepherd-acp-reconnect-does-not-load-into-retained-history ()
+  (dolist (capabilities '(((loadSession . t) (sessionCapabilities . ((resume . :null))))
+                          ((loadSession . t) (sessionCapabilities . ((resume . nil))))))
+    (shepherd-tests--with-acp-agent
+      (setf (shepherd-session-id session) "saved")
+      (shepherd-tests--acp-update
+       session "saved" '((sessionUpdate . "agent_message_chunk")
+                         (content . ((type . "text") (text . "Already rendered")))))
+      (let ((history (shepherd-session-blocks session)))
+        (shepherd--handshake session nil "saved" "session/resume")
+        (shepherd-tests--reply session (car messages)
+                               `((result . ((protocolVersion . 1)
+                                            (agentCapabilities . ,capabilities)))))
+        (if (eq :null (alist-get 'resume (alist-get 'sessionCapabilities capabilities)))
+            (progn
+              (should (equal (alist-get 'method (car messages)) "initialize"))
+              (should (eq (shepherd-session-status session) 'error))
+              (should (string-match-p "reconnecting without replay" (shepherd-session-last-error session))))
+          (should (equal (alist-get 'method (car messages)) "session/resume"))
+          (shepherd-tests--reply session (car messages) '((result . nil)))
+          (should (eq (shepherd-session-status session) 'idle)))
+        (should (eq (shepherd-session-blocks session) history))))))
+
+(ert-deftest shepherd-acp-mcp-transports-follow-initialize-capabilities ()
+  (dolist (capabilities '(((http . t) (sse . :false)) ((sse . t)) nil))
+    (shepherd-tests--with-acp-agent
+      (let ((shepherd-mcp-servers '((:name "stdio" :command "./server")
+                                    (:name "http" :type http :url "https://example.test/mcp")
+                                    (:name "sse" :type sse :url "https://example.test/sse"))))
+        (shepherd--handshake session nil nil)
+        (shepherd-tests--reply session (car messages)
+                               `((result . ((protocolVersion . 1)
+                                            (agentCapabilities . ((mcpCapabilities . ,capabilities)))))))
+        (let* ((servers (alist-get 'mcpServers (alist-get 'params (car messages))))
+               (stdio (aref servers 0)))
+          (should (equal (mapcar (lambda (entry) (alist-get 'name entry)) servers)
+                         (cond ((alist-get 'http capabilities) '("stdio" "http"))
+                               ((alist-get 'sse capabilities) '("stdio" "sse"))
+                               (t '("stdio")))))
+          (should (equal (alist-get 'command stdio) (expand-file-name "server" temporary-file-directory)))
+          (should-not (assq 'type stdio))
+          (should (equal (alist-get 'env stdio) [])))
+        (let ((attach (car messages)))
+          (shepherd-tests--reply
+           session attach '((error . ((code . -32603) (message . "Cannot connect")
+                                      (data . ((details . "stdio: not reachable")))))))
+          (should (eq (car messages) attach))
+          (should (equal (shepherd-session-last-error session) "Cannot connect: stdio: not reachable")))))))
+
+(ert-deftest shepherd-acp-options-use-group-values-and-typed-booleans ()
+  (shepherd-tests--with-acp-agent
+    (let ((options '[((id . "engine") (name . "Engine") (category . "model")
+                      (type . "select") (currentValue . "id /  3")
+                      (options . [((group . "recommended") (name . "Recommended")
+                                   (options . [((value . "id /  3") (name . "Fast model"))]))
+                                  ((group . "other") (name . "Other")
+                                   (options . [((value . "strict") (name . "Accurate model"))]))]))
+                     ((id . "cache") (name . "Cache") (type . "boolean") (currentValue . t))
+                     ((id . "future") (type . "future-option"))]))
+      (shepherd--handshake session nil nil)
+      (let* ((params (alist-get 'params (car messages)))
+             (client (alist-get 'clientCapabilities params))
+             (config (alist-get 'configOptions (alist-get 'session client))))
+        (should (assq 'boolean config)))
+      (shepherd-tests--reply session (car messages) '((result . ((protocolVersion . 1)))))
+      (shepherd-tests--acp-update session "saved" `((sessionUpdate . "config_option_update")
+                                                      (configOptions . ,options)))
+      (shepherd-tests--reply session (car messages) '((result . ((sessionId . "saved")))))
+      (should (equal (shepherd-model-label session) "Fast model"))
+      (should (equal (plist-get (shepherd-config-option-for-category session "model") :options)
+                     '(("id /  3" . "Fast model") ("strict" . "Accurate model"))))
+      (should-not (shepherd-config-option session "future"))
+      (shepherd-set-config-option session "cache" :false)
+      (let ((params (alist-get 'params (car messages))))
+        (should (equal (alist-get 'configId params) "cache"))
+        (should (equal (alist-get 'type params) "boolean"))
+        (should (eq (alist-get 'value params) :false)))
+      (shepherd-tests--reply
+       session (car messages)
+       '((result . ((configOptions . [((id . "cache") (name . "Cache")
+                                       (type . "boolean") (currentValue . :false))
+                                      ((id . "model") (name . "A simulation option") (type . "select")
+                                       (currentValue . "strict")
+                                       (options . [((value . "strict") (name . "Strict"))]))])))))
+      (should (eq (shepherd-config-value session "cache") :false))
+      (should-not (shepherd-model-label session))
+      (shepherd-tests--acp-update session "saved" '((sessionUpdate . "config_option_update") (configOptions . [])))
+      (should-not (shepherd-config-option session "cache")))))
+
+(ert-deftest shepherd-acp-session-metadata-patches-only-the-addressed-title ()
+  (shepherd-tests--with-acp-agent
+    (setf (shepherd-session-id session) "here")
+    (shepherd-tests--acp-update session "here" '((sessionUpdate . "session_info_update")
+                                                   (title . "Agent's title")))
+    (shepherd-tests--acp-update session "elsewhere" '((sessionUpdate . "session_info_update")
+                                                        (title . "Another session")))
+    (shepherd-tests--acp-update session "here" '((sessionUpdate . "session_info_update")
+                                                   (updatedAt . "2026-12-08T09:45:20Z")))
+    (should (equal (shepherd-session-label session) "Agent's title"))
+    (shepherd-tests--acp-update session "here" '((sessionUpdate . "session_info_update")
+                                                   (title . :null)))
+    (should-not (equal (shepherd-session-label session) "Agent's title"))))
+
+(ert-deftest shepherd-acp-unknown-method-errors-only-for-requests ()
+  (shepherd-tests--with-acp-agent
+    (shepherd--handshake session nil nil)
+    (let* ((initialize (car messages))
+           (id (alist-get 'id initialize)))
+      (shepherd--process-filter session "{\"jsonrpc\":\"2.0\",\"method\":\"other/notification\"}\n")
+      (should (eq (car messages) initialize))
+      ;; An overlapping agent id must not consume our pending initialize.
+      (shepherd--process-filter session (format "{\"jsonrpc\":\"2.0\",\"method\":\"other/request\",\"id\":%d}\n" id))
+      (should (equal (alist-get 'id (car messages)) id))
+      (should (= (alist-get 'code (alist-get 'error (car messages))) -32601))
+      (shepherd-tests--reply session initialize '((result . ((protocolVersion . 1)))))
+      (should (equal (alist-get 'method (car messages)) "session/new")))))
 
 (ert-deftest shepherd-error-send-resumes-with-only-new-prompt ()
   "A rejected turn recovers on new input without replaying or retrying it."
@@ -2049,18 +2465,11 @@ ACP -- so the list has to drop them, or every named session adds a row
 titled after the scaffolding sentence."
   (let ((tmp (file-name-as-directory (expand-file-name temporary-file-directory)))
         (keep (file-name-as-directory (expand-file-name "~/src/shepherd"))))
-    (cl-flet ((entry (cwd) (list :id "x" :cwd cwd :title "")))
-      (should (shepherd--naming-session-p
-               (entry (concat tmp "shepherd-titleABC123/"))))
-      ;; A real session in a temp dir is still a session.
-      (should-not (shepherd--naming-session-p (entry (concat tmp "other-123/"))))
-      (should-not (shepherd--naming-session-p (entry keep)))
-      ;; A project that merely contains the word is not a naming session.
-      (should-not (shepherd--naming-session-p (entry (concat keep "src/shepherd-title/"))))
-      (should (equal (length (shepherd--drop-naming-sessions
-                              (list (entry (concat tmp "shepherd-titleQ/"))
-                                    (entry keep))))
-                     1)))))
+    (should (shepherd--naming-cwd-p (concat tmp "shepherd-titleABC123/")))
+    ;; A real session in a temp dir is still a session.
+    (should-not (shepherd--naming-cwd-p (concat tmp "other-123/")))
+    (should-not (shepherd--naming-cwd-p keep))
+    (should-not (shepherd--naming-cwd-p (concat keep "src/shepherd-title/")))))
 
 ;;; Sound tests appended to the suite.
 
@@ -2189,8 +2598,7 @@ titled after the scaffolding sentence."
                     :id "delete-other" :cwd directory :status 'idle
                     :last-activity (float-time) :cost 3.0))
             (shepherd--sessions (list target other))
-            (shepherd--recorded-cache nil)
-            (shepherd--recorded-stamp (float-time))
+            (shepherd--recorded-cache (list (list nil (float-time))))
             (shepherd--session-file-cache nil)
             (shepherd--session-file-stamp (float-time))
             (shepherd-costs--location-cache (make-hash-table :test #'equal))
@@ -2234,7 +2642,7 @@ titled after the scaffolding sentence."
                  (shepherd-rename-session session (concat "Local " id))
                  (should (shepherd-costs-breakdown session))
                  (push (list :id id :cwd directory :title (shepherd-session-title session)
-                             :updated (float-time)) shepherd--recorded-cache)))
+                             :updated (float-time)) (cdr (shepherd--recorded-snapshot nil)))))
              (setq protected-files
                    (list (concat (car target-files) ".bak")
                          (concat (car target-files) ".lock")
@@ -2486,7 +2894,7 @@ titled after the scaffolding sentence."
       (should-not (process-live-p (shepherd-session-process native-worker)))
       (dolist (path target-files) (should-not (file-exists-p path)))
       (dolist (path other-files) (should (file-regular-p path)))
-      (should (equal (mapcar (lambda (entry) (plist-get entry :id)) shepherd--recorded-cache)
+      (should (equal (mapcar (lambda (entry) (plist-get entry :id)) (shepherd--recorded-last))
                      '("delete-other")))
       (should-not (gethash "delete-target" shepherd--renamed))
       (should-not (assoc "delete-target" (shepherd-tests--saved-names)))
@@ -2565,7 +2973,7 @@ titled after the scaffolding sentence."
       (should (process-live-p (shepherd-session-process other)))
       (should (buffer-live-p (shepherd-session-buffer other)))
       (should (equal shepherd--sessions (list other)))
-      (should-not (cl-find "delete-target" shepherd--recorded-cache :test #'equal
+      (should-not (cl-find "delete-target" (shepherd--recorded-last) :test #'equal
                            :key (lambda (entry) (plist-get entry :id))))
       (should-not (gethash "delete-target" shepherd--renamed))
       (should-not (assoc "delete-target" (shepherd-tests--saved-names)))
@@ -2588,7 +2996,7 @@ titled after the scaffolding sentence."
         (should (eq (cdr (shepherd-tests--select-session-row "delete-other")) other)))
       (should-not (buffer-live-p view))
       (should (buffer-live-p (shepherd-session-buffer other)))
-      (should (equal (mapcar (lambda (entry) (plist-get entry :id)) shepherd--recorded-cache)
+      (should (equal (mapcar (lambda (entry) (plist-get entry :id)) (shepherd--recorded-last))
                      '("delete-other")))
       (should-not (gethash "delete-target" shepherd--renamed))
       (should-not (assoc "delete-target" (shepherd-tests--saved-names)))
@@ -2662,7 +3070,7 @@ titled after the scaffolding sentence."
                         (shepherd--append-text worker 'answer "Session deleted: delete-target")
                         '((stopReason . "end_turn")))
                        ("session/list"
-                        (if (or (not prompted) (alist-get 'cursor params))
+                        (if (or (not prompted) (and (listp params) (alist-get 'cursor params)))
                             '((sessions . [((sessionId . "delete-target"))]))
                           '((sessions . [((sessionId . "delete-other"))])
                             (nextCursor . "second-page"))))
@@ -2734,7 +3142,7 @@ titled after the scaffolding sentence."
         (should (eq (cdr (shepherd-tests--select-session-row "delete-other")) other)))
       (should-not (buffer-live-p view))
       (should (buffer-live-p (shepherd-session-buffer other)))
-      (should (equal (mapcar (lambda (entry) (plist-get entry :id)) shepherd--recorded-cache)
+      (should (equal (mapcar (lambda (entry) (plist-get entry :id)) (shepherd--recorded-last))
                      '("delete-other")))
       (should-not (gethash "delete-target" shepherd--renamed))
       (should-not (assoc "delete-target" (shepherd-tests--saved-names)))
@@ -3093,8 +3501,7 @@ titled after the scaffolding sentence."
                      (should (string-match-p "Step 3/4:" (summary-text)))
                      (should (string-match-p "1 failed: Failed operation" (summary-text)))
                      t)))
-          (shepherd--ask-permission
-           session "Delete file" '(((kind . "allow_once") (optionId . "allow")))))
+          (shepherd--ask-permission session "Delete file"))
         (should-not (string-match-p "Approval needed" (summary-text)))
         (shepherd--apply-update
          session '((sessionUpdate . "plan")
@@ -3479,8 +3886,7 @@ titled after the scaffolding sentence."
                          (should (string-match-p "Approval needed: Delete important file" (shepherd-tests--visible-text)))
                          (should (string-match-p "1 failed" (shepherd-tests--visible-text))))
                        t)))
-            (should (eq (shepherd--ask-permission
-                         session "Delete important file" '(((kind . "allow_once") (optionId . "allow")))) 'allow)))
+            (shepherd--ask-permission session "Delete important file"))
           (should observed))
         (should-not (shepherd-session-permission session))
         (should-not (string-match-p "Approval needed" (buffer-string)))
@@ -5148,6 +5554,80 @@ Expect a nonzero exit if REJECT is non-nil."
       (when (buffer-live-p (shepherd-session-proc-buffer session))
         (kill-buffer (shepherd-session-proc-buffer session))))))
 
+(ert-deftest shepherd-custom-agent-keeps-its-command-across-turns-and-restarts ()
+  "Drive an independent stdio ACP peer without any omp configuration."
+  (shepherd-tests--with-names-file
+    (let* ((argument "one literal argument; $(exit 1)")
+           (peer '(let ((tag (pop command-line-args-left)))
+                    (while t
+                      (let* ((request (json-parse-string (read-from-minibuffer "") :object-type 'alist))
+                             (method (alist-get 'method request))
+                             (result
+                              (pcase method
+                                ("initialize" '((protocolVersion . 1)
+                                                (agentCapabilities . ((sessionCapabilities . ((resume . ())))))))
+                                ("session/new" '((sessionId . "s")))
+                                ("session/resume"
+                                 (unless (equal "s" (alist-get 'sessionId (alist-get 'params request)))
+                                   (error "Resumed the wrong session"))
+                                 (setq tag (concat "resumed: " tag))
+                                 (make-hash-table))
+                                ("session/prompt"
+                                 (princ (json-serialize
+                                         `((jsonrpc . "2.0") (method . "session/update")
+                                           (params . ((sessionId . "s")
+                                                      (update . ((sessionUpdate . "agent_message_chunk")
+                                                                 (content . ((type . "text") (text . ,tag))))))))))
+                                 (terpri)
+                                 '((stopReason . "end_turn")))
+                                (_ (error "Unexpected method %s" method)))))
+                        (princ (json-serialize `((jsonrpc . "2.0") (id . ,(alist-get 'id request))
+                                                 (result . ,result))))
+                        (terpri)))))
+           (shepherd-agent-command
+            (list (expand-file-name invocation-name invocation-directory) "-Q" "--batch"
+                  "--eval" (prin1-to-string peer) (copy-sequence argument)))
+           (shepherd-extra-arguments '("--omp-only"))
+           (shepherd--sessions nil)
+           (shepherd-generate-titles t)
+           session)
+      (cl-labels ((settle ()
+                    (let ((deadline (+ (float-time) 3))
+                          (proc (shepherd-session-process session)))
+                      (while (and (< (float-time) deadline)
+                                  (memq (shepherd-session-status session) '(starting busy)))
+                        (accept-process-output proc 0.02))
+                      (should (eq (shepherd-session-status session) 'idle)))))
+        (unwind-protect
+            (cl-letf (((symbol-function 'shepherd--emacs-environment)
+                       (lambda () (ert-fail "Custom agent requested the omp extension")))
+                      ((symbol-function 'shepherd-executable)
+                       (lambda () (ert-fail "Custom agent tried to launch omp"))))
+              (setq session (shepherd-start directory))
+              (should (equal (process-command (shepherd-session-process session)) shepherd-agent-command))
+              ;; Even an in-place customization edit must not retarget the live session.
+              (aset (car (last shepherd-agent-command)) 0 ?X)
+              (let ((shepherd-agent-command '("not-the-running-agent")))
+                (shepherd-send-prompt session "First prompt")
+                (settle)
+                (should (equal (shepherd-session-id session) "s"))
+                (should (equal (shepherd-block-text (car (shepherd-session-blocks session))) argument))
+                (shepherd-restart session nil)
+                (settle)
+                (shepherd-send-prompt session "Second prompt")
+                (settle)
+                (should (equal (shepherd-block-text (car (shepherd-session-blocks session)))
+                               (concat "resumed: " argument)))))
+          (when session (shepherd-stop session)))))))
+
+(ert-deftest shepherd-custom-agent-displays-reported-currency-without-the-omp-store ()
+  (let ((session (shepherd-session--create :agent-command '("other-agent"))))
+    (cl-letf (((symbol-function 'shepherd-costs--sessions-root)
+               (lambda () (ert-fail "Custom agent consulted the omp store"))))
+      (shepherd--apply-update session '((sessionUpdate . "usage_update")
+                                        (used . 42) (cost . ((amount . 1.25) (currency . "CAD")))))
+      (should (equal (shepherd-costs-label session) "1.25 CAD")))))
+
 (ert-deftest shepherd-editor-access-reaches-the-originating-emacs-and-reuses-it ()
   (shepherd-tests--with-editor-probe
     (with-temp-buffer
@@ -5774,7 +6254,7 @@ Expect a nonzero exit if REJECT is non-nil."
   "Framed agent requests preserve valid IDs and resolve selected/cancelled outcomes."
   (dolist (id '("permission-1" 0 17))
     (dolist (action '(approve cancel))
-      (let ((session (shepherd-session--create :cwd temporary-file-directory))
+      (let ((session (shepherd-session--create :id "current" :cwd temporary-file-directory))
             (shepherd-permission-action action)
             replies)
         ;; An agent ID can collide with one of our outstanding requests.
@@ -5786,7 +6266,8 @@ Expect a nonzero exit if REJECT is non-nil."
                         (json-serialize
                          `((jsonrpc . "2.0") (id . ,id)
                            (method . "session/request_permission")
-                           (params . ((toolCall . ((title . "Write file")))
+                           (params . ((sessionId . "current")
+                                      (toolCall . ((title . "Write file")))
                                       (options . [((optionId . "reject") (kind . "reject_once"))
                                                   ((optionId . "allow") (kind . "allow_once"))])))))
                         "\n"))
@@ -5801,6 +6282,31 @@ Expect a nonzero exit if REJECT is non-nil."
                            '((outcome . "selected") (optionId . "allow"))
                          '((outcome . "cancelled")))))
         (should (gethash id (shepherd-session-pending session)))))))
+
+(ert-deftest shepherd-permission-only-grants-once-to-the-addressed-session ()
+  (dolist (action '(approve ask))
+    (dolist (scenario '(both-options persistent-only foreign-session))
+      (shepherd-tests--with-acp-agent
+        (setf (shepherd-session-id session) "current")
+        (let* ((shepherd-permission-action action)
+               (target (if (eq scenario 'foreign-session) "elsewhere" "current"))
+               (persistent '((kind . "allow_always") (optionId . "allow_once") (name . "Remember")))
+               (once '((kind . "allow_once") (optionId . "opaque-once-id") (name . "This time")))
+               (options (if (eq scenario 'persistent-only) (vector persistent) (vector persistent once)))
+               asked)
+          (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) (setq asked t))))
+            (shepherd--process-filter
+             session
+             (concat (json-serialize
+                      `((jsonrpc . "2.0") (id . "permission") (method . "session/request_permission")
+                        (params . ((sessionId . ,target) (options . ,options)
+                                   (toolCall . ((toolCallId . "call") (title . "Run tool")))))))
+                     "\n")))
+          (should (eq asked (and (eq action 'ask) (eq scenario 'both-options))))
+          (should (equal (alist-get 'outcome (alist-get 'result (car messages)))
+                         (if (eq scenario 'both-options)
+                             '((outcome . "selected") (optionId . "opaque-once-id"))
+                           '((outcome . "cancelled"))))))))))
 
 (ert-deftest shepherd-title-allocation-failure-preserves-the-real-turn ()
   "Workspace/config failure never spawns a namer or prevents the real prompt."
@@ -6127,8 +6633,8 @@ the list would hide the very thing they were choosing from."
     (cl-letf (((symbol-function 'shepherd-transcript-open)
                (lambda (_session &optional display)
                  (push (list 'live display) seen) nil))
-              ((symbol-function 'shepherd--open-session-id)
-               (lambda (_id &optional display)
+              ((symbol-function 'shepherd--open-recorded)
+               (lambda (_recorded &optional display)
                  (push (list 'stored display) seen) nil))
               ((symbol-function 'magit-current-section)
                (lambda () (shepherd-list-root-section)))
@@ -6158,6 +6664,222 @@ the list would hide the very thing they were choosing from."
                  (lambda () (cons 'live nil))))
         (shepherd-list-visit)
         (should (equal (car seen) (list 'live nil)))))))
+
+(ert-deftest shepherd-ui-live-selection-survives-agent-change ()
+  "Same short ID and title from two live agents must not merge their rows or choices."
+  (let* ((now (float-time))
+         (agent '("external-agent" "--acp"))
+         (omp (shepherd-session--create :id "s1" :title "Review" :status 'idle
+                                        :cwd temporary-file-directory :last-activity now))
+         (custom (shepherd-session--create :id "s1" :title "Review" :status 'idle
+                                           :cwd temporary-file-directory :last-activity (- now 1)
+                                           :agent-command agent))
+         (shepherd-agent-command nil)
+         (shepherd--sessions (list custom omp))
+         (shepherd--recorded-cache (list (list nil now) (list agent now))))
+    (cl-letf (((symbol-function 'shepherd-transcript-open)
+               (lambda (session &optional _display) session)))
+      (with-temp-buffer
+        (shepherd-list-mode)
+        (shepherd-list--refresh)
+        (should (eq (cdr (shepherd-tests--select-session-row "s1")) omp))
+        (setq shepherd-agent-command agent)
+        (setf (shepherd-session-last-activity custom) (+ now 1))
+        (shepherd-list--refresh)
+        (should (eq (shepherd-list-visit) omp))
+        (should (eq (shepherd-switch "s1") custom)))
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (_prompt table &rest _)
+                   (let* ((choices (all-completions "Review" table))
+                          (metadata (completion-metadata "Review" table nil))
+                          (annotate (completion-metadata-get metadata 'annotation-function)))
+                     (should (= (length choices) 2))
+                     (should-not (equal (car choices) (cadr choices)))
+                     (let ((annotations (mapcar annotate choices)))
+                       (should (cl-some (lambda (text)
+                                          (string-match-p "external-agent \\[[[:xdigit:]]\\{8\\}\\]" text))
+                                        annotations))
+                       (nth (cl-position "  idle" annotations :test #'equal) choices))))))
+        (should (eq (call-interactively #'shepherd-switch) omp))))))
+
+(ert-deftest shepherd-ui-stored-row-opens-original-agent ()
+  "A stored row remains distinct from a live session with the same opaque ID."
+  (let* ((agent '("external-agent" "--acp"))
+         (omp (shepherd-session--create :id "x" :cwd temporary-file-directory
+                                        :title "Review" :status 'idle))
+         (shepherd--sessions (list omp))
+         (recorded (list :id "x" :cwd temporary-file-directory :title ""
+                         :agent-command agent :updated (float-time)))
+         (shepherd-agent-command agent)
+         (shepherd--recorded-cache (list (list agent (float-time) recorded))))
+    (with-temp-buffer
+      (shepherd-list-mode)
+      (shepherd-list--refresh)
+      (goto-char (point-min))
+      (should (re-search-forward "^  stored +x " nil t))
+      (beginning-of-line)
+      (setq shepherd-agent-command nil)
+      (cl-letf (((symbol-function 'shepherd-start)
+                 (lambda (cwd _callback id)
+                   (shepherd-session--create :cwd cwd :id id :agent-command shepherd-agent-command)))
+                ((symbol-function 'shepherd-transcript-open)
+                 (lambda (session &optional _display) session)))
+        (let ((attached (shepherd-list-visit)))
+          (should-not (eq attached omp))
+          (should (equal (shepherd-session-id attached) "x"))
+          (should (equal (shepherd-session-agent-command attached) agent)))))))
+
+(ert-deftest shepherd-ui-roster-follows-local-invocation-and-global-default ()
+  "A timer sees the caller's local history, but a global list follows default changes."
+  (let* ((original (default-value 'shepherd-agent-command))
+         (local '("external-agent" "--profile" "local"))
+         (other '("external-agent" "--profile" "other"))
+         (shepherd-list-buffer-name (generate-new-buffer-name " *shepherd-ui-roster*"))
+         (shepherd--sessions nil)
+         (shepherd--recorded-cache
+          (cl-loop for command in (list nil local other)
+                   for title in '("Global history" "Local history" "Other history")
+                   collect (list command (float-time)
+                                 (list :id "x" :cwd temporary-file-directory :title title
+                                       :agent-command command :updated (float-time))))))
+    (unwind-protect
+        (save-window-excursion
+          (set-default 'shepherd-agent-command nil)
+          (cl-letf (((symbol-function 'shepherd-recorded) (lambda (&rest _) (shepherd--recorded-last))))
+            (with-temp-buffer
+              (setq-local shepherd-agent-command local)
+              (shepherd-list))
+            (with-temp-buffer
+              (let ((roster (shepherd-list-buffer)))
+                (shepherd-list--refresh-tick roster)
+                (with-current-buffer roster
+                  (should (string-match-p "Local history" (buffer-string)))
+                  (should-not (string-match-p "Global history" (buffer-string))))
+                (shepherd-list)
+                (should (string-match-p "Global history" (buffer-string)))
+                (set-default 'shepherd-agent-command other)
+                (shepherd-list--refresh-tick roster)
+                (should (string-match-p "Other history" (buffer-string)))
+                (should-not (string-match-p "Global history" (buffer-string)))))))
+      (set-default 'shepherd-agent-command original)
+      (when-let* ((roster (shepherd-list-buffer)))
+        (kill-buffer roster)))))
+
+(ert-deftest shepherd-ui-custom-transcript-rejects-approval-before-prompt ()
+  "Never offer omp approval presets on another agent's transcript."
+  (with-temp-buffer
+    (shepherd-mode)
+    (setq-local shepherd--session
+                (shepherd-session--create :id "x" :cwd temporary-file-directory
+                                          :status 'idle :agent-command '("external-agent")))
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (&rest _) (ert-fail "Offered omp approval presets"))))
+      (should-error (call-interactively #'shepherd-switch-approval) :type 'user-error))))
+
+(ert-deftest shepherd-ui-custom-deletion-closes-only-matching-transcript ()
+  "Custom deletion means removing history; decline keeps every view intact."
+  (let* ((agent '("external-agent" "--acp"))
+         (custom-view (generate-new-buffer " *shepherd-custom-delete*"))
+         (omp-view (generate-new-buffer " *shepherd-omp-delete*"))
+         (id (buffer-name custom-view))
+         (shepherd--sessions nil)
+         (shepherd--recorded-cache nil)
+         (shepherd--renamed (make-hash-table :test #'equal))
+         confirm deleted)
+    (unwind-protect
+        (progn
+          (dolist (view (list custom-view omp-view))
+            (with-current-buffer view
+              (shepherd-mode)
+              (setq-local shepherd--session
+                          (shepherd-session--create
+                           :id id :cwd temporary-file-directory :status 'stopped
+                           :agent-command (and (eq view custom-view) agent)))))
+          (cl-letf (((symbol-function 'shepherd--call-with-worker)
+                     (lambda (_command callback) (funcall callback nil)))
+                    ((symbol-function 'shepherd--initialize-worker)
+                     (lambda (&rest _) '((delete))))
+                    ((symbol-function 'shepherd--request-sync)
+                     (lambda (&rest _) (setq deleted t) nil))
+                    ((symbol-function 'yes-or-no-p)
+                     (lambda (prompt)
+                       (should (string-match-p "from the agent's history" prompt))
+                       (should (string-match-p "external-agent \\[[[:xdigit:]]\\{8\\}\\]" prompt))
+                       confirm))
+                    ((symbol-function 'shepherd-costs-forget-session)
+                     (lambda (&rest _) (ert-fail "Deleted omp cost history"))))
+            (with-current-buffer custom-view (shepherd-delete-session))
+            (should (buffer-live-p custom-view))
+            (should-not deleted)
+            (setq confirm t)
+            (with-current-buffer custom-view (shepherd-delete-session))
+            (should deleted)
+            (should-not (buffer-live-p custom-view))
+            (should (buffer-live-p omp-view))))
+      (dolist (view (list custom-view omp-view))
+        (when (buffer-live-p view) (kill-buffer view))))))
+
+(ert-deftest shepherd-ui-option-picker-preserves-opaque-values ()
+  "Category-driven pickers must send the agent's exact IDs and typed values."
+  (with-temp-buffer
+    (shepherd-mode)
+    (setq-local shepherd--session
+                (shepherd-session--create
+                 :id "x" :cwd temporary-file-directory :status 'idle
+                 :agent-command '("external-agent")
+                 :config-options '((:id "engine" :category "model" :type "select"
+                                     :current "old" :options (("old" . "First engine")
+                                                              ("a  b" . "Next engine")))
+                                    (:id "reflect" :category "thought_level" :type "boolean"
+                                     :current t :options ((t . "On") (:false . "Off")))
+                                    (:id "workspace" :category "mode" :type "select"
+                                     :current "default" :options (("default" . "Read only"))))))
+    (let ((status (apply #'concat (shepherd--mode-line-status shepherd--session))))
+      (should (string-match-p "First engine" status))
+      (should (string-match-p "Read only" status)))
+    (let (requests)
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (prompt table &rest _)
+                   (when (string-prefix-p "Model" prompt)
+                     ;; A session update can reorder options while the picker is open.
+                     (push '(:id "new-engine" :category "model" :type "select"
+                             :current "a  b" :options (("a  b" . "Another engine")))
+                           (shepherd-session-config-options shepherd--session)))
+                   (cl-find-if (lambda (label)
+                                 (string-match-p (if (string-prefix-p "Model" prompt)
+                                                     "Next engine" "Off")
+                                                 label))
+                               (all-completions "" table))))
+                ((symbol-function 'shepherd--request)
+                 (lambda (_session method params _callback)
+                   (when (equal method "session/set_config_option")
+                     (push (cons (alist-get 'configId params) (alist-get 'value params)) requests)))))
+        (call-interactively #'shepherd-switch-model)
+        (call-interactively #'shepherd-switch-thinking))
+      (should (equal (nreverse requests) '(("engine" . "a  b") ("reflect" . :false)))))))
+
+(ert-deftest shepherd-ui-mcp-changes-do-not-offer-unsupported-restart ()
+  "A non-resumable agent cannot restart, but declarations still apply to future sessions."
+  (let* ((dir (make-temp-file "shepherd-mcp-ui-" t))
+         (shepherd-mcp-file (expand-file-name "servers.el" dir))
+         (shepherd-mcp-servers nil)
+         (shepherd--mcp-file-servers nil))
+    (unwind-protect
+        (with-temp-buffer
+          (shepherd-mode)
+          (setq-local shepherd--session
+                      (shepherd-session--create :id "x" :status 'idle :cwd dir
+                                                :agent-command '("external-agent")))
+          (cl-letf (((symbol-function 'y-or-n-p)
+                     (lambda (&rest _) (ert-fail "Offered an unsupported restart"))))
+            (shepherd-mcp-add "local" "stdio" "example" nil nil nil)
+            (setq shepherd--mcp-file-servers nil)
+            (shepherd--load-mcp-servers)
+            (should (equal (plist-get (car shepherd--mcp-file-servers) :name) "local"))
+            (shepherd-mcp-remove "local")
+            (shepherd--load-mcp-servers)
+            (should-not shepherd--mcp-file-servers)))
+      (delete-directory dir t))))
 
 (provide 'shepherd-tests)
 ;;; shepherd-tests.el ends here

@@ -49,7 +49,7 @@
 
 
 (defgroup shepherd nil
-  "Drive omp sessions from Emacs."
+  "Run and observe ACP agent sessions from Emacs."
   :group 'tools
   :prefix "shepherd-")
 
@@ -351,7 +351,9 @@ session files.  It is returned only when those three add up to the aggregate the
 agent reported over ACP, because a split beside a total it does not explain
 misdirects worse than showing no split at all."
   (let ((stated (shepherd-session-cost session)))
-    (when (and (numberp stated) (> stated 0))
+    (when (and (not (shepherd-session-agent-command session))
+               (member (shepherd-session-cost-currency session) '(nil "USD"))
+               (numberp stated) (> stated 0))
       (let* ((root (shepherd-costs--sessions-root))
              (id (shepherd-session-id session))
              (located (shepherd-costs--find-session root id)))
@@ -369,7 +371,7 @@ misdirects worse than showing no split at all."
                     :advisors advisors))))))))
 
 (defun shepherd-costs--format-amount (amount)
-  "Format AMOUNT in USD, keeping enough digits to be useful below a cent."
+  "Format AMOUNT, keeping enough digits to be useful below one cent."
   (if (and (> amount 0) (< amount 0.01))
       (format "%.4f" amount)
     (format "%.2f" amount)))
@@ -394,15 +396,20 @@ advisor reads as a plain agent figure instead of a row of zeroes."
                          " + ")
               " USD"))))
 
+(defun shepherd-costs-total-label (session)
+  "Format SESSION's aggregate ACP cost in the agent's reported currency."
+  (when-let* ((amount (shepherd-session-cost session)))
+    (let ((currency (or (shepherd-session-cost-currency session)
+                        (unless (shepherd-session-agent-command session) "USD"))))
+      (string-join (delq nil (list (shepherd-costs--format-amount amount) currency)) " "))))
+
 (defun shepherd-costs-label (session)
   "Return SESSION's cost for a mode line or an echo area, or nil.
 The split when omp's files reconcile with the agent's total, and the bare
 aggregate otherwise."
-  (let ((split (shepherd-costs-breakdown session))
-        (stated (shepherd-session-cost session)))
-    (or (and split (shepherd-costs--split-label split))
-        (when (numberp stated)
-          (format "%s USD" (shepherd-costs--format-amount stated))))))
+  (or (when-let* ((split (shepherd-costs-breakdown session)))
+        (shepherd-costs--split-label split))
+      (shepherd-costs-total-label session)))
 
 (provide 'shepherd-costs)
 ;;; shepherd-costs.el ends here
