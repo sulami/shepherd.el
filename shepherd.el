@@ -32,10 +32,11 @@
 ;; Emacs owns the child process, so turn state is exact rather than guessed.
 ;; Entry points:
 ;;
-;;   M-x shepherd-new             ask where to start a session
-;;   M-x shepherd-new-in-project  start in the current project without asking
-;;   M-x shepherd-switch          move between sessions, live or stored
-;;   M-x shepherd-list            show every live session and its turn state
+;;   M-x shepherd-new                ask where to start a session
+;;   M-x shepherd-new-other-window   start one beside the current window
+;;   M-x shepherd-new-in-project     start in the current project without asking
+;;   M-x shepherd-switch             move between sessions, live or stored
+;;   M-x shepherd-list               show every live session and its turn state
 ;;
 ;; The transcript buffer uses `shepherd-mode' and is disposable: it renders
 ;; the blocks the session holds, so closing it loses nothing and reopening it
@@ -376,13 +377,33 @@ Ignore duplicate-name suffixes so repeated updates keep buffer-list order."
           (with-current-buffer buffer
             (rename-buffer wanted t)))))))
 
+(defconst shepherd-transcript-display-action
+  '((display-buffer-reuse-window display-buffer-same-window))
+  "How to show a transcript when the caller does not choose a window.
+Reuse a window already showing the transcript, so returning to the
+conversation from an activity trace lands on the view already on screen;
+otherwise replace the selected window.  Opening a chat is a jump, not a
+side panel, and splitting the frame for every session fills it with panes.")
+
+(defconst shepherd-other-window-display-action
+  '(display-buffer-use-some-window
+    (inhibit-same-window . t)
+    (inhibit-switch-frame . nil))
+  "How to show a transcript without replacing the selected window.
+`inhibit-same-window' keeps what the reader is looking at on screen: the
+session list a row was clicked in, or the buffer `shepherd-new-other-window'
+was invoked from.  `use-some-window' rather than `pop-up-window' reuses an
+existing window when one is free instead of always splitting, which keeps
+the frame from filling with panes.")
+
 (defun shepherd-transcript-open (session &optional display)
   "Show SESSION's conversation, rebuilding it from the session's blocks.
 Closing a view is harmless: buffer text and markers are disposable.
 
-DISPLAY is the action passed to `pop-to-buffer', or nil for its default.
-A mouse click in the session list passes an action that shows the transcript
-in another window, so the row you clicked stays visible and a second click
+DISPLAY is the action passed to `pop-to-buffer'; nil uses
+`shepherd-transcript-display-action'.  A mouse click in the session list
+passes `shepherd-other-window-display-action' to show the transcript in
+another window, so the row you clicked stays visible and a second click
 opens another session instead of replacing the first."
   (let ((buffer (shepherd-session-buffer session)))
     (unless (buffer-live-p buffer)
@@ -395,7 +416,7 @@ opens another session instead of replacing the first."
     (with-current-buffer buffer
       (setq-local default-directory (shepherd-session-cwd session)))
     (shepherd-transcript-sync-name session)
-    (pop-to-buffer buffer display)
+    (pop-to-buffer buffer (or display shepherd-transcript-display-action))
     (shepherd-transcript-render session)
     (with-current-buffer buffer
       (setq shepherd--table-layout-width (shepherd-table-effective-width))
@@ -626,16 +647,25 @@ user is not already looking."
       (read-directory-name "Start session in: " root))))
 
 ;;;###autoload
-(defun shepherd-new (&optional directory)
+(defun shepherd-new (&optional directory display)
   "Start an agent session in DIRECTORY, asking for one when called interactively.
 The prompt starts at the current project root, so the common case of
-starting in the project being edited is a single RET."
+starting in the project being edited is a single RET.  The transcript
+replaces the selected window unless DISPLAY asks for another one, as
+`shepherd-new-other-window' does."
   (interactive (list (shepherd--read-directory)))
   (let* ((root (file-name-as-directory
                 (expand-file-name (or directory (shepherd-project-root)))))
          (session (shepherd-start root)))
     (message "Starting an agent in %s…" root)
-    (shepherd-transcript-open session)))
+    (shepherd-transcript-open session display)))
+
+;;;###autoload
+(defun shepherd-new-other-window (&optional directory)
+  "Start an agent session in DIRECTORY without replacing the current window.
+The directory prompt is the same as `shepherd-new'."
+  (interactive (list (shepherd--read-directory)))
+  (shepherd-new directory shepherd-other-window-display-action))
 
 ;;;###autoload
 (defun shepherd-new-in-project ()
@@ -1288,21 +1318,11 @@ in this row.  Trailing empty metadata never adds padding or separators."
       ('shepherd-list-stored-section (cons 'stored (oref section value)))
       (_ (user-error "No session here")))))
 
-(defconst shepherd-list-mouse-display-action
-  '(display-buffer-use-some-window
-    (inhibit-same-window . t)
-    (inhibit-switch-frame . nil))
-  "How a clicked row opens its transcript: in another window.
-`inhibit-same-window' keeps the list on screen, so a second click opens a
-second session rather than replacing the one just opened.  `use-some-window'
-rather than `pop-up-window' reuses an existing window when one is free
-instead of always splitting, which keeps the frame from filling with panes.")
-
 (defun shepherd-list-visit (&optional display)
   "Open the selected session, or toggle the selected group heading.
 A stored row is resumed in its own directory, as required by ACP.
-DISPLAY is forwarded to `shepherd-transcript-open'; nil means `pop-to-buffer'
-decides, which is what RET gets."
+DISPLAY is forwarded to `shepherd-transcript-open'; nil replaces the
+selected window, which is what RET gets."
   (interactive)
   (if (eq (oref (magit-current-section) type) 'shepherd-list-group-section)
       (shepherd-list-toggle-section)
@@ -1318,7 +1338,7 @@ aimed at a row the reader keeps wanting to see, while RET is a deliberate
 jump into the transcript."
   (interactive "e")
   (mouse-set-point event)
-  (shepherd-list-visit shepherd-list-mouse-display-action))
+  (shepherd-list-visit shepherd-other-window-display-action))
 
 (defun shepherd-list-mark-read ()
   "Clear the unread mark on the session at point.

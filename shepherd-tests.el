@@ -6806,12 +6806,12 @@ Expect a nonzero exit if REJECT is non-nil."
   "A clicked row opens its transcript in another window, RET does not care.
 The click is aimed at a row the reader wants to keep seeing, so replacing
 the list would hide the very thing they were choosing from."
-  (should (equal shepherd-list-mouse-display-action
+  (should (equal shepherd-other-window-display-action
                  '(display-buffer-use-some-window (inhibit-same-window . t)
                                                   (inhibit-switch-frame . nil))))
   ;; The action must forbid the same window, or clicking replaces the list.
   (should (eq (cdr (assq 'inhibit-same-window
-                         (cdr shepherd-list-mouse-display-action)))
+                         (cdr shepherd-other-window-display-action)))
               t))
   ;; Both open paths forward it: live and stored rows.
   (let (seen)
@@ -6832,16 +6832,16 @@ the list would hide the very thing they were choosing from."
                  (lambda () (cons 'live nil)))
                 ((symbol-function 'shepherd-list--session-at-point)
                  (lambda () nil)))
-        (shepherd-list-visit shepherd-list-mouse-display-action)
-        (should (equal (car seen) (list 'live shepherd-list-mouse-display-action))))
+        (shepherd-list-visit shepherd-other-window-display-action)
+        (should (equal (car seen) (list 'live shepherd-other-window-display-action))))
       (setq seen nil)
       (cl-letf (((symbol-function 'oref)
                  (lambda (_object _slot) 'shepherd-list-live-section))
                 ((symbol-function 'shepherd-list--entry-at-point)
                  (lambda () (cons 'stored (list :id "stored-id")))))
-        (shepherd-list-visit shepherd-list-mouse-display-action)
-        (should (equal (car seen) (list 'stored shepherd-list-mouse-display-action))))
-      ;; RET passes no action, leaving it to `pop-to-buffer'.
+        (shepherd-list-visit shepherd-other-window-display-action)
+        (should (equal (car seen) (list 'stored shepherd-other-window-display-action))))
+      ;; RET passes no action, leaving it to the default display action.
       (setq seen nil)
       (cl-letf (((symbol-function 'oref)
                  (lambda (_object _slot) 'shepherd-list-live-section))
@@ -6849,6 +6849,37 @@ the list would hide the very thing they were choosing from."
                  (lambda () (cons 'live nil))))
         (shepherd-list-visit)
         (should (equal (car seen) (list 'live nil)))))))
+
+(ert-deftest shepherd-new-replaces-the-window-unless-asked-otherwise ()
+  "Starting a chat replaces the selected window; only the -other-window
+command splits, so a new chat does not leave the previous buffer beside it."
+  (let* ((session (shepherd-session--create
+                   :id "new-window" :cwd temporary-file-directory
+                   :title "New window" :status 'idle))
+         (shepherd--sessions (list session))
+         (shepherd--recorded-cache nil))
+    (cl-letf (((symbol-function 'shepherd-start) (lambda (&rest _) session)))
+      (unwind-protect
+          (save-window-excursion
+            (delete-other-windows)
+            (switch-to-buffer (get-buffer-create " *shepherd-work*"))
+            (let ((work (current-buffer)))
+              (shepherd-new temporary-file-directory)
+              (should (= 1 (length (window-list))))
+              (should (eq (window-buffer (selected-window))
+                          (shepherd-session-buffer session)))
+              (should (buffer-live-p work))
+              (kill-buffer (shepherd-session-buffer session))
+              (switch-to-buffer work)
+              (shepherd-new-other-window temporary-file-directory)
+              (should (= 2 (length (window-list))))
+              (should (eq (window-buffer (selected-window))
+                          (shepherd-session-buffer session)))
+              (should (eq (window-buffer (get-buffer-window work t)) work))))
+        (when (buffer-live-p (shepherd-session-buffer session))
+          (kill-buffer (shepherd-session-buffer session)))
+        (when-let* ((work (get-buffer " *shepherd-work*")))
+          (kill-buffer work))))))
 
 (ert-deftest shepherd-ui-live-selection-survives-agent-change ()
   "Same short ID and title from two live agents must not merge their rows or choices."
