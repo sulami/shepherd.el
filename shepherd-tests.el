@@ -32,7 +32,7 @@
                  :status 'idle :last-activity now)))
          (shepherd--recorded-cache (list (list nil now stored)))
          (shepherd-recorded-cache-seconds 60))
-    (cl-letf (((symbol-function 'shepherd--agent-sessions)
+    (cl-letf (((symbol-function 'shepherd--start-worker)
                (lambda (&rest _) (error "Redraw must not fetch history"))))
       (with-temp-buffer
         (shepherd-list-mode)
@@ -2710,6 +2710,13 @@ titled after the scaffolding sentence."
     (goto-char (oref row start))
     (shepherd-list--entry-at-point)))
 
+(defun shepherd-tests--await-roster-catch-up ()
+  "Dispatch the pending roster redraw, with a bounded wait."
+  (let ((deadline (+ (float-time) 2)))
+    (while (and shepherd-list--catch-up-timer (< (float-time) deadline))
+      (sleep-for 0.05))
+    (should-not shepherd-list--catch-up-timer)))
+
 (defun shepherd-tests--saved-names ()
   "Read the isolated names file, including changes persisted by deletion."
   (with-temp-buffer
@@ -2870,7 +2877,8 @@ titled after the scaffolding sentence."
           (shepherd-list-timeout 0.01)
           (shepherd-delete-timeout 5.0)
           native-worker resume-reply resume-ready-at prompted)
-      (with-current-buffer list-buffer
+      (save-window-excursion
+        (switch-to-buffer list-buffer)
         (shepherd-list--refresh)
         (shepherd-tests--select-session-row "delete-target")
         (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
@@ -2978,8 +2986,13 @@ titled after the scaffolding sentence."
                      t)))
           (call-interactively #'shepherd-delete-session)))
       (should-not (buffer-live-p view))
-      ;; The invoking transcript has died, but the real list still refreshes.
+      ;; Closing the invoking transcript leaves the hidden roster untouched.
       (with-current-buffer list-buffer
+        (should (shepherd-tests--select-session-row "delete-target")))
+      (save-window-excursion
+        (switch-to-buffer list-buffer)
+        (run-hook-with-args 'pre-redisplay-functions (selected-window))
+        (shepherd-tests--await-roster-catch-up)
         (let (present)
           (magit-map-sections
            (lambda (section)
@@ -3013,7 +3026,8 @@ titled after the scaffolding sentence."
     (shepherd-stop target)
     (let ((view (shepherd-session-buffer target))
           (other-costs (mapcar (lambda (path) (gethash path shepherd-costs--totals-cache)) other-files)))
-      (with-current-buffer list-buffer
+      (save-window-excursion
+        (switch-to-buffer list-buffer)
         (shepherd-list--refresh)
         (should (eq (car (shepherd-tests--select-session-row "delete-target")) 'stored))
         (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
@@ -3119,7 +3133,8 @@ titled after the scaffolding sentence."
     (shepherd-stop target)
     (let ((view (shepherd-session-buffer target))
           deferred-worker prompted)
-      (with-current-buffer list-buffer
+      (save-window-excursion
+        (switch-to-buffer list-buffer)
         (shepherd-list--refresh)
         (shepherd-tests--select-session-row "delete-target")
         (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
@@ -6961,23 +6976,63 @@ command splits, so a new chat does not leave the previous buffer beside it."
     (unwind-protect
         (save-window-excursion
           (set-default 'shepherd-agent-command nil)
-          (cl-letf (((symbol-function 'shepherd-recorded) (lambda (&rest _) (shepherd--recorded-last))))
-            (with-temp-buffer
-              (setq-local shepherd-agent-command local)
-              (shepherd-list))
-            (with-temp-buffer
-              (let ((roster (shepherd-list-buffer)))
-                (shepherd-list--refresh-tick roster)
-                (with-current-buffer roster
-                  (should (string-match-p "Local history" (buffer-string)))
-                  (should-not (string-match-p "Global history" (buffer-string))))
-                (shepherd-list)
-                (should (string-match-p "Global history" (buffer-string)))
-                (set-default 'shepherd-agent-command other)
-                (shepherd-list--refresh-tick roster)
-                (should (string-match-p "Other history" (buffer-string)))
-                (should-not (string-match-p "Global history" (buffer-string)))))))
+          (with-temp-buffer
+            (setq-local shepherd-agent-command local)
+            (shepherd-list))
+          (with-temp-buffer
+            (let ((roster (shepherd-list-buffer)))
+              (shepherd-list--refresh-tick roster)
+              (with-current-buffer roster
+                (should (string-match-p "Local history" (buffer-string)))
+                (should-not (string-match-p "Global history" (buffer-string))))
+              (shepherd-list)
+              (should (string-match-p "Global history" (buffer-string)))
+              (set-default 'shepherd-agent-command other)
+              (shepherd-list--refresh-tick roster)
+              (should (string-match-p "Other history" (buffer-string)))
+              (should-not (string-match-p "Global history" (buffer-string))))))
       (set-default 'shepherd-agent-command original)
+      (when-let* ((roster (shepherd-list-buffer)))
+        (kill-buffer roster)))))
+
+(ert-deftest shepherd-ui-hidden-roster-catches-up-only-when-shown ()
+  "Pause while hidden and catch up even if no window changed buffers."
+  (let* ((shepherd-list-buffer-name (generate-new-buffer-name " *shepherd-ui-roster*"))
+         (shepherd-agent-command nil)
+         (shepherd--recorded-cache (list (list nil (float-time))))
+         (session (shepherd-session--create :id "live" :title "Before hiding"
+                                            :cwd temporary-file-directory))
+         (shepherd--sessions (list session)))
+    (puthash 1 '("session/prompt" . ignore) (shepherd-session-pending session))
+    (unwind-protect
+        (save-window-excursion
+          (shepherd-list)
+          (let ((roster (current-buffer)))
+            (should (string-match-p "Before hiding" (buffer-string)))
+            (should (timerp shepherd-list--refresh-timer))
+            ;; Model an iconified frame: the list is in the same window
+            ;; but no visible frame is displaying it.
+            (cl-letf (((symbol-function 'get-buffer-window) #'ignore)
+                      ((symbol-function 'get-buffer-window-list) #'ignore))
+              (setf (shepherd-session-title session) "While hidden")
+              (shepherd--after-turn session)
+              (shepherd-list--refresh-tick roster)
+              (should (string-match-p "Before hiding" (buffer-string)))
+              (should-not shepherd-list--refresh-timer))
+            ;; Another terminal can display the list when the selected
+            ;; terminal cannot see it.
+            (cl-letf (((symbol-function 'get-buffer-window) #'ignore))
+              (run-hook-with-args 'pre-redisplay-functions (selected-window))
+              (should (string-match-p "Before hiding" (buffer-string)))
+              ;; The frame can disappear again before the timer runs.
+              (cl-letf (((symbol-function 'get-buffer-window-list) #'ignore))
+                (shepherd-tests--await-roster-catch-up)
+                (should (string-match-p "Before hiding" (buffer-string)))
+                (should-not shepherd-list--refresh-timer))
+              (run-hook-with-args 'pre-redisplay-functions (selected-window))
+              (shepherd-tests--await-roster-catch-up)
+              (should (string-match-p "While hidden" (buffer-string)))
+              (should (timerp shepherd-list--refresh-timer)))))
       (when-let* ((roster (shepherd-list-buffer)))
         (kill-buffer roster)))))
 

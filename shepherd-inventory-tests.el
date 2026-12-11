@@ -15,10 +15,14 @@
           (shepherd--renamed (make-hash-table :test #'equal))
           (shepherd--title-targets (make-hash-table :test #'eq))
           (shepherd--recorded-cache nil)
+          (shepherd--recorded-refreshes (make-hash-table :test #'equal))
+          (shepherd--recorded-refresh-errors (make-hash-table :test #'equal))
           (shepherd--sessions nil)
           (shepherd-delete-timeout 3)
           (shepherd-list-timeout 3))
      (unwind-protect (progn ,@body)
+       (maphash (lambda (command _job) (shepherd--cancel-recorded-refresh command))
+                shepherd--recorded-refreshes)
        (dolist (session (copy-sequence shepherd--sessions))
          (shepherd-stop session))
        (delete-directory directory t))))
@@ -216,6 +220,346 @@ JSON-RPC reply fragment (result or error) for the session named shared."
             (setq worker (shepherd-request-title omp "omp prompt"))
             (should (and worker (process-live-p (shepherd-session-process worker)))))
         (when worker (shepherd--title-finish worker))))))
+
+(defun shepherd-inventory-tests--list-command (directory)
+  "Return an ACP fixture that gates each reply on a file in DIRECTORY."
+  (list "/bin/sh" "-c"
+        (concat "printf 'start\\n' >> \"$1/events\"\n"
+                "while IFS= read -r line; do\n"
+                "  case \"$line\" in\n"
+                "    *'\"method\":\"initialize\"'*) request=initialize ;;\n"
+                "    *'\"method\":\"session/list\"'*'\"cursor\":\"page-two\"'*) request=second ;;\n"
+                "    *'\"method\":\"session/list\"'*) request=first ;;\n"
+                "    *'\"method\":\"session/delete\"'*'\"sessionId\":\"shared\"'*) request=delete ;;\n"
+                "    *) exit 1 ;;\n"
+                "  esac\n"
+                "  printf '%s\\n' \"$request\" >> \"$1/events\"\n"
+                "  while [ ! -f \"$1/$request.reply\" ]; do sleep 0.02; done\n"
+                "  IFS= read -r reply < \"$1/$request.reply\" || exit 1\n"
+                "  id=${line#*'\"id\":'}; id=${id%%[!0-9]*}\n"
+                "  printf '{\"jsonrpc\":\"2.0\",\"id\":%s,%s}\\n' \"$id\" \"$reply\"\n"
+                "done\n")
+        "shepherd-list-test-agent" directory))
+
+(defun shepherd-inventory-tests--list-processes ()
+  "Return the Emacs subprocesses running this test's ACP command."
+  (cl-remove-if-not (lambda (process)
+                      (equal (process-command process) shepherd-agent-command))
+                    (process-list)))
+
+(defmacro shepherd-inventory-tests--list-fixture (&rest body)
+  "Run BODY with a private sessions list and controllable ACP process."
+  (declare (indent 0) (debug t))
+  `(save-window-excursion
+     (with-temp-buffer
+       (shepherd-inventory-tests--isolated
+         (let* ((shepherd-list-buffer-name (generate-new-buffer-name " *shepherd-inventory-list*"))
+                (shepherd-agent-command (shepherd-inventory-tests--list-command directory))
+                (shepherd-recorded-cache-seconds 60))
+           (unwind-protect (progn ,@body)
+             (dolist (process (shepherd-inventory-tests--list-processes))
+               (delete-process process))
+             (when-let* ((buffer (shepherd-list-buffer)))
+               (kill-buffer buffer))))))))
+
+(defun shepherd-inventory-tests--list-reply (directory request reply)
+  "Publish the JSON-RPC REPLY fragment for REQUEST in DIRECTORY."
+  (let ((file (expand-file-name (concat request ".reply") directory)))
+    (with-temp-file (concat file ".new") (insert reply "\n"))
+    (rename-file (concat file ".new") file t)))
+
+(defun shepherd-inventory-tests--list-ready (directory)
+  "Allow the ACP fixture in DIRECTORY to finish initialization."
+  (shepherd-inventory-tests--list-reply
+   directory "initialize"
+   (concat "\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{"
+           "\"sessionCapabilities\":{\"list\":{},\"delete\":{}}}}")))
+
+(defun shepherd-inventory-tests--list-page (directory request rows &optional next)
+  "Answer REQUEST in DIRECTORY with session ID/title pairs ROWS and cursor NEXT."
+  (let ((sessions (vconcat (mapcar (lambda (row)
+                                    `((sessionId . ,(car row))
+                                      (title . ,(cdr row)) (cwd . ,directory)))
+                                  rows))))
+    (shepherd-inventory-tests--list-reply
+     directory request
+     (concat "\"result\":" (json-serialize
+                            `((sessions . ,sessions) ,@(when next `((nextCursor . ,next)))))))))
+
+(defun shepherd-inventory-tests--list-events (directory)
+  "Return the agent starts and requests observed in DIRECTORY."
+  (let ((file (expand-file-name "events" directory)))
+    (if (file-exists-p file)
+        (with-temp-buffer
+          (insert-file-contents file)
+          (buffer-string))
+      "")))
+
+(defun shepherd-inventory-tests--list-live (directory id title)
+  "Add a live session with ID and TITLE in DIRECTORY."
+  (let ((session (shepherd-session--create
+                  :id id :title title :cwd directory :status 'idle
+                  :agent-command shepherd-agent-command
+                  :process (make-pipe-process :name "inventory-list-fixture" :noquery t))))
+    (push session shepherd--sessions)
+    session))
+
+(defun shepherd-inventory-tests--list-contains-p (text)
+  "Return non-nil if the list buffer or its header contains TEXT."
+  (with-current-buffer (shepherd-list-buffer)
+    (let ((status-form (cadr (assq :eval header-line-format))))
+      (or (string-search text (buffer-string))
+          (and status-form (string-search text (or (eval status-form t) "")))))))
+
+(defmacro shepherd-inventory-tests--await (condition)
+  "Wait for CONDITION while dispatching process output, with a fixed bound."
+  `(let ((deadline (+ (float-time) 3)))
+     (while (and (not ,condition) (< (float-time) deadline))
+       (accept-process-output nil 0.02))
+     (should ,condition)))
+
+(ert-deftest shepherd-inventory-list-opens-without-waiting-and-coalesces-pages ()
+  "Render live rows immediately, then publish both pages from one worker."
+  (shepherd-inventory-tests--list-fixture
+    (shepherd-inventory-tests--list-live directory "live" "A live session")
+    (shepherd-inventory-tests--list-page directory "first" '(("one" . "Page one")) "page-two")
+    ;; The agent cannot finish initialization until `shepherd-list' returns.
+    (shepherd-list)
+    (should (shepherd-inventory-tests--list-contains-p "A live session"))
+    (should (shepherd-inventory-tests--list-contains-p "Loading history…"))
+    (shepherd-inventory-tests--list-ready directory)
+    (shepherd-inventory-tests--await
+     (string-suffix-p "second\n" (shepherd-inventory-tests--list-events directory)))
+    (dotimes (_ 2)
+      (with-temp-buffer (shepherd-list))
+      (shepherd-list-refresh))
+    (should (= 1 (length (shepherd-inventory-tests--list-processes))))
+    (should-not (shepherd-inventory-tests--list-contains-p "Page one"))
+    (shepherd-inventory-tests--list-page directory "second" '(("two" . "Page two")))
+    (shepherd-inventory-tests--await (shepherd-inventory-tests--list-contains-p "Page two"))
+    (should (shepherd-inventory-tests--list-contains-p "Page one"))
+    (should-not (shepherd-inventory-tests--list-contains-p "Loading history…"))
+    (should (equal (shepherd-inventory-tests--list-events directory)
+                   "start\ninitialize\nfirst\nsecond\n"))
+    ;; A new buffer should reuse fresh history but still show it when stale.
+    (delete-file (expand-file-name "initialize.reply" directory))
+    (kill-buffer (shepherd-list-buffer))
+    (let ((workers (shepherd-inventory-tests--list-processes)))
+      (with-temp-buffer (shepherd-list))
+      (should (shepherd-inventory-tests--list-contains-p "Page two"))
+      (should-not (shepherd-inventory-tests--list-contains-p "Loading history…"))
+      (should-not (cl-set-difference (shepherd-inventory-tests--list-processes) workers)))
+    (let ((shepherd-recorded-cache-seconds 0))
+      (with-temp-buffer (shepherd-list))
+      (should (shepherd-inventory-tests--list-contains-p "A live session"))
+      (should (shepherd-inventory-tests--list-contains-p "Page one"))
+      (should (shepherd-inventory-tests--list-contains-p "Page two"))
+      (should (shepherd-inventory-tests--list-contains-p "Loading history…")))))
+
+(ert-deftest shepherd-inventory-list-gives-each-request-its-own-timeout ()
+  "A page can arrive within its own budget after the initial budget elapsed."
+  (shepherd-inventory-tests--list-fixture
+    (let ((shepherd-list-timeout 1.5))
+      (shepherd-inventory-tests--list-page directory "first" '(("one" . "First page")) "page-two")
+      (shepherd-list)
+      (sleep-for 0.85)
+      (shepherd-inventory-tests--list-ready directory)
+      (shepherd-inventory-tests--await
+       (string-suffix-p "second\n" (shepherd-inventory-tests--list-events directory)))
+      (sleep-for 0.85)
+      (shepherd-inventory-tests--list-page directory "second" '(("two" . "Last page")))
+      (shepherd-inventory-tests--await (shepherd-inventory-tests--list-contains-p "Last page"))
+      (should (shepherd-inventory-tests--list-contains-p "First page")))))
+
+(ert-deftest shepherd-inventory-list-keeps-last-complete-history-on-page-failure ()
+  "A stalled or refused later page must not replace complete history."
+  (dolist (failure '(timeout rpc))
+    (ert-info ((format "Later page failure: %s" failure))
+      (shepherd-inventory-tests--list-fixture
+        (shepherd-inventory-tests--list-ready directory)
+        (shepherd-inventory-tests--list-page
+         directory "first" '(("one" . "Saved one") ("two" . "Saved two")))
+        (shepherd-list)
+        (shepherd-inventory-tests--await (shepherd-inventory-tests--list-contains-p "Saved two"))
+        (shepherd-inventory-tests--list-page
+         directory "first" '(("partial" . "Partial result")) "page-two")
+        (let ((shepherd-list-timeout (if (eq failure 'timeout) 1.25 shepherd-list-timeout)))
+          (shepherd-list-refresh)
+          (should (shepherd-inventory-tests--list-contains-p "Loading history…"))
+          (shepherd-inventory-tests--await
+           (string-suffix-p "second\n" (shepherd-inventory-tests--list-events directory)))
+          (should (shepherd-inventory-tests--list-contains-p "Saved one"))
+          (should (shepherd-inventory-tests--list-contains-p "Saved two"))
+          (should-not (shepherd-inventory-tests--list-contains-p "Partial result"))
+          (when (eq failure 'rpc)
+            (shepherd-inventory-tests--list-reply
+             directory "second" "\"error\":{\"code\":-32603,\"message\":\"fixture refused page\"}"))
+          (shepherd-inventory-tests--await
+           (shepherd-inventory-tests--list-contains-p "History refresh failed:"))
+          (should (shepherd-inventory-tests--list-contains-p "Saved one"))
+          (should (shepherd-inventory-tests--list-contains-p "Saved two"))
+          (should-not (shepherd-inventory-tests--list-contains-p "Partial result"))
+          (should-not (shepherd-inventory-tests--list-contains-p "Loading history…")))))))
+
+(ert-deftest shepherd-inventory-list-keeps-rename-from-during-refresh ()
+  "A buffered page cannot undo a newer local name when it becomes visible."
+  (shepherd-inventory-tests--list-fixture
+    (let ((session (shepherd-inventory-tests--list-live directory "named" "Live title")))
+      (shepherd-inventory-tests--list-ready directory)
+      (shepherd-inventory-tests--list-page
+       directory "first" '(("named" . "Old agent title")) "page-two")
+      (shepherd-list)
+      (shepherd-inventory-tests--await
+       (string-suffix-p "second\n" (shepherd-inventory-tests--list-events directory)))
+      (shepherd-rename-session session "New local title")
+      ;; Remove the live row so it cannot mask a stale title in stored history.
+      (shepherd-stop session)
+      (shepherd-inventory-tests--list-page directory "second" '(("other" . "Next page")))
+      (shepherd-inventory-tests--await (shepherd-inventory-tests--list-contains-p "Next page"))
+      (should (shepherd-inventory-tests--list-contains-p "New local title"))
+      (should-not (shepherd-inventory-tests--list-contains-p "Old agent title")))))
+
+(ert-deftest shepherd-inventory-list-does-not-revive-session-deleted-during-refresh ()
+  "A session deleted during a paginated refresh must stay out of history."
+  (shepherd-inventory-tests--list-fixture
+    (shepherd-inventory-tests--list-ready directory)
+    (shepherd-inventory-tests--list-page
+     directory "first" '(("shared" . "Remove this row") ("keep" . "Keep this row")))
+    (shepherd-list)
+    (shepherd-inventory-tests--await (shepherd-inventory-tests--list-contains-p "Remove this row"))
+    (shepherd-inventory-tests--list-page
+     directory "first" '(("shared" . "Remove this row")) "page-two")
+    (shepherd-list-refresh)
+    (shepherd-inventory-tests--await
+     (string-suffix-p "second\n" (shepherd-inventory-tests--list-events directory)))
+    (shepherd-inventory-tests--list-reply directory "delete" "\"result\":{}")
+    (goto-char (point-min))
+    (should (search-forward "Remove this row" nil t))
+    (cl-letf (((symbol-function 'yes-or-no-p) #'always))
+      (shepherd-delete-session))
+    (should-not (shepherd-inventory-tests--list-contains-p "Remove this row"))
+    (shepherd-inventory-tests--list-page directory "second" '(("keep" . "Keep this row")))
+    (shepherd-inventory-tests--await
+     (not (shepherd-inventory-tests--list-contains-p "Loading history…")))
+    (should-not (shepherd-inventory-tests--list-contains-p "Remove this row"))
+    (should (shepherd-inventory-tests--list-contains-p "Keep this row"))))
+
+(ert-deftest shepherd-inventory-list-ignores-reply-for-other-profile ()
+  "A completed refresh loads only the history for the selected profile."
+  (shepherd-inventory-tests--list-fixture
+    (let* ((first-agent shepherd-agent-command)
+           (second-agent '("/bin/sh" "-c" "exit 99"))
+           (second-entry (list :id "shared" :title "Second profile" :cwd directory
+                               :agent-command second-agent :updated 0))
+           (shepherd--recorded-cache (list (list second-agent (float-time) second-entry))))
+      (shepherd-list)
+      (with-temp-buffer
+        (setq-local shepherd-agent-command second-agent)
+        (shepherd-list))
+      (should (shepherd-inventory-tests--list-contains-p "Second profile"))
+      (shepherd-inventory-tests--list-ready directory)
+      (shepherd-inventory-tests--list-page directory "first" '(("shared" . "First profile")))
+      (shepherd-inventory-tests--await
+       (cdr (shepherd--recorded-snapshot first-agent)))
+      (should (shepherd-inventory-tests--list-contains-p "Second profile"))
+      (should-not (shepherd-inventory-tests--list-contains-p "First profile"))
+      (with-temp-buffer (shepherd-list))
+      (should (shepherd-inventory-tests--list-contains-p "First profile"))
+      (should-not (shepherd-inventory-tests--list-contains-p "Second profile")))))
+
+(ert-deftest shepherd-inventory-completion-joins-list-refresh ()
+  "A synchronous deadline leaves the active list refresh and its pages intact."
+  (shepherd-inventory-tests--list-fixture
+    (shepherd-inventory-tests--list-ready directory)
+    (shepherd-inventory-tests--list-page directory "first" '(("one" . "First")) "page-two")
+    (shepherd-list)
+    (shepherd-inventory-tests--await
+     (string-suffix-p "second\n" (shepherd-inventory-tests--list-events directory)))
+    (should-error (shepherd-agent-sessions 0.02))
+    (should (shepherd-inventory-tests--list-contains-p "Loading history…"))
+    (shepherd-inventory-tests--list-page directory "second" '(("two" . "Second")))
+    (should (equal (sort (mapcar (lambda (entry) (plist-get entry :title)) (shepherd-recorded t))
+                         #'string<)
+                   '("First" "Second")))
+    (should (equal (shepherd-inventory-tests--list-events directory)
+                   "start\ninitialize\nfirst\nsecond\n"))
+    (should (shepherd-inventory-tests--list-contains-p "Second"))))
+
+(ert-deftest shepherd-inventory-list-outlasts-first-completion-waiter ()
+  "A list that joins completion does not inherit its shorter deadline."
+  (shepherd-inventory-tests--list-fixture
+    (let ((timer (run-at-time 0.01 nil #'shepherd-list)))
+      (unwind-protect
+          (progn
+            (should-error (shepherd-agent-sessions 0.25))
+            (should (shepherd-inventory-tests--list-contains-p "Loading history…"))
+            (shepherd-inventory-tests--list-ready directory)
+            (shepherd-inventory-tests--list-page directory "first" '(("one" . "History row")))
+            (shepherd-inventory-tests--await
+             (shepherd-inventory-tests--list-contains-p "History row"))
+            (should (equal (shepherd-inventory-tests--list-events directory)
+                           "start\ninitialize\nfirst\n")))
+        (cancel-timer timer)))))
+
+(ert-deftest shepherd-inventory-completion-timeout-reports-failure-in-list ()
+  "When completion owns the timed-out fetch, the list explains why it kept its cache."
+  (shepherd-inventory-tests--list-fixture
+    (let* ((entry (list :id "saved" :title "Cached history" :cwd directory :updated 0
+                        :agent-command shepherd-agent-command))
+           (shepherd--recorded-cache (list (list shepherd-agent-command (float-time) entry))))
+      (shepherd-list)
+      (shepherd-inventory-tests--list-page directory "first" '(("one" . "Partial page")) "page-two")
+      (let ((shepherd-list-timeout 0.65)
+            (timer (run-at-time 0.2 nil #'shepherd-inventory-tests--list-ready directory)))
+        (unwind-protect
+            (should (equal (shepherd-recorded t) (list entry)))
+          (cancel-timer timer)))
+      (should (shepherd-inventory-tests--list-contains-p "History refresh failed: Session inventory timed out"))
+      (should (shepherd-inventory-tests--list-contains-p "Cached history"))
+      (should-not (shepherd-inventory-tests--list-contains-p "Partial page")))))
+
+(ert-deftest shepherd-inventory-list-keeps-agent-title-update-between-pages ()
+  "A refresh cannot restore old agent titles, including explicitly cleared ones."
+  (shepherd-inventory-tests--list-fixture
+    (let ((renamed (shepherd-inventory-tests--list-live directory "renamed" "Live rename"))
+          (cleared (shepherd-inventory-tests--list-live directory "cleared" "Live clear")))
+      (shepherd-inventory-tests--list-ready directory)
+      (shepherd-inventory-tests--list-page
+       directory "first" '(("renamed" . "Stale title") ("cleared" . "Cleared title")) "page-two")
+      (shepherd-list)
+      (shepherd-inventory-tests--await
+       (string-suffix-p "second\n" (shepherd-inventory-tests--list-events directory)))
+      (shepherd--apply-update renamed '((sessionUpdate . "session_info_update") (title . "New title")))
+      (shepherd--apply-update cleared '((sessionUpdate . "session_info_update") (title . :null)))
+      (shepherd-stop renamed)
+      (shepherd-stop cleared)
+      (shepherd-inventory-tests--list-page directory "second" '(("other" . "Next page")))
+      (shepherd-inventory-tests--await (shepherd-inventory-tests--list-contains-p "Next page"))
+      (should (shepherd-inventory-tests--list-contains-p "New title"))
+      (should-not (shepherd-inventory-tests--list-contains-p "Stale title"))
+      (should-not (shepherd-inventory-tests--list-contains-p "Cleared title")))))
+
+(ert-deftest shepherd-inventory-list-refresh-switches-cached-rows-before-failure ()
+  "A failed forced refresh cannot leave the previous profile's rows visible."
+  (shepherd-inventory-tests--list-fixture
+    (let* ((other '("/bin/sh" "-c" "exit 99"))
+           (shepherd--recorded-cache
+            (list (list shepherd-agent-command (float-time)
+                        (list :id "x" :title "Old profile" :cwd directory :updated 0
+                              :agent-command shepherd-agent-command))
+                  (list other (float-time)
+                        (list :id "x" :title "New profile" :cwd directory :updated 0
+                              :agent-command other)))))
+      (shepherd-list)
+      (should (shepherd-inventory-tests--list-contains-p "Old profile"))
+      (let ((shepherd-agent-command other))
+        (shepherd-list-refresh)
+        (should (shepherd-inventory-tests--list-contains-p "New profile"))
+        (should-not (shepherd-inventory-tests--list-contains-p "Old profile"))
+        (shepherd-inventory-tests--await
+         (shepherd-inventory-tests--list-contains-p "History refresh failed:"))
+        (should (shepherd-inventory-tests--list-contains-p "New profile"))
+        (should-not (shepherd-inventory-tests--list-contains-p "Old profile"))))))
 
 (provide 'shepherd-inventory-tests)
 ;;; shepherd-inventory-tests.el ends here

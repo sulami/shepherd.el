@@ -190,9 +190,8 @@ breakdown read this store; nothing else is authoritative for either."
 (declare-function shepherd--current-session "shepherd" ())
 (declare-function shepherd-mode "shepherd" ())
 (defvar shepherd--session)
-(declare-function shepherd-list--refresh "shepherd" ())
+(declare-function shepherd-list--redraw-if-visible "shepherd" ())
 (declare-function shepherd-list-buffer "shepherd" ())
-(declare-function shepherd--list-refresh-if-live "shepherd" ())
 
 (defconst shepherd--protocol-version 1
   "ACP protocol version this client speaks.")
@@ -2237,7 +2236,7 @@ one way to say \"I have seen all of these\" in a single command."
       (when (buffer-live-p buffer)
         (with-current-buffer buffer
           (when (derived-mode-p 'shepherd-list-mode)
-            (shepherd-list--refresh)))))
+            (shepherd-list--redraw-if-visible)))))
     (message "shepherd: %s marked read"
              (if (zerop cleared) "nothing" (format "%d session%s" cleared
                                                   (if (= cleared 1) "" "s"))))))
@@ -2445,7 +2444,8 @@ startup failure can release everything through `shepherd--title-finish'."
           (shepherd-title-resources-process resources))))
 
 (defun shepherd--worker-filter (worker &optional handle-message)
-  "Return an ACP process filter for WORKER with optional HANDLE-MESSAGE."
+  "Return an ACP filter for WORKER with optional HANDLE-MESSAGE.
+The worker sentinel can enqueue a callback after accepted output."
   (let (parts draining deferred)
     (lambda (_proc chunk)
       ;; A reply sent inside a filter may itself let Emacs read output.
@@ -2456,18 +2456,20 @@ startup failure can release everything through `shepherd--title-finish'."
         (unwind-protect
             (let (queued)
               (while chunk
-                (let ((start 0) newline)
-                  (while (setq newline (string-search "\n" chunk start))
-                    (let* ((part (substring chunk start newline))
-                           (line (if parts
-                                     (mapconcat #'identity (nreverse (cons part parts)) "")
-                                   part)))
-                      (setq parts nil start (1+ newline))
-                      (shepherd--worker-handle-line worker line handle-message)))
-                  ;; Keep incomplete pieces without recopying or rescanning
-                  ;; the earlier pieces each time the pipe yields a chunk.
-                  (when (< start (length chunk))
-                    (push (if (zerop start) chunk (substring chunk start)) parts)))
+                (if (stringp chunk)
+                    (let ((start 0) newline)
+                      (while (setq newline (string-search "\n" chunk start))
+                        (let* ((part (substring chunk start newline))
+                               (line (if parts
+                                         (mapconcat #'identity (nreverse (cons part parts)) "")
+                                       part)))
+                          (setq parts nil start (1+ newline))
+                          (shepherd--worker-handle-line worker line handle-message)))
+                      ;; Keep incomplete pieces without recopying or rescanning
+                      ;; the earlier pieces each time the pipe yields a chunk.
+                      (when (< start (length chunk))
+                        (push (if (zerop start) chunk (substring chunk start)) parts)))
+                  (funcall chunk))
                 (unless queued
                   (setq queued (nreverse deferred) deferred nil))
                 (setq chunk (pop queued))))
@@ -2772,6 +2774,7 @@ agent's latest title.  A null update only clears a title from the agent."
         (source (shepherd-session-title-source session))
         (old (shepherd-session-title session)))
     (setf (shepherd-session-agent-title session) title)
+    (shepherd--record-agent-title-update session title)
     (when-let* ((entry (shepherd--recorded-find-session session)))
       (setf (plist-get entry :agent-title) title
             (plist-get entry :title)
@@ -2890,10 +2893,9 @@ Restored names override agent titles until explicitly cleared."
 ;;; Persistence
 
 (defvar shepherd-list-timeout 5
-  "Seconds to wait for the agent's session list.
-The agent answers in well under a second in practice, so this only bounds
-a misbehaving binary and stays short enough to sit behind a completion
-prompt.")
+  "Seconds allowed for session discovery to respond.
+This bounds the entire synchronous fetch for completion.  Background
+refreshes get this much time per request, including initialization.")
 
 (defcustom shepherd-delete-timeout 60
   "Seconds allowed for each phase of session deletion.
@@ -2904,24 +2906,43 @@ This does not change `shepherd-list-timeout' for completion inventory."
   :type 'number
   :group 'shepherd)
 
-(defun shepherd--call-with-worker (command callback)
-  "Call CALLBACK with a short-lived ACP worker running COMMAND."
-  (let* ((launch-directory (shepherd--agent-launch-directory command))
-         (worker (shepherd-session--create :cwd launch-directory :agent-command command))
+(defun shepherd--start-worker (command &optional sentinel)
+  "Start an ACP worker for COMMAND and return (WORKER . STDERR)."
+  (let* ((default-directory (shepherd--agent-launch-directory command))
+         (worker (shepherd-session--create :cwd default-directory :agent-command command))
          (stderr (make-pipe-process :name "shepherd-worker-stderr" :noquery t :filter #'ignore)))
     (unwind-protect
         (progn
-          (let ((default-directory launch-directory))
-            (setf (shepherd-session-process worker)
-                  (make-process :name "shepherd-worker"
-                                :command (shepherd--agent-argv command 'always-ask)
-                                :coding 'utf-8-unix :noquery t :connection-type 'pipe
-                                :filter (shepherd--worker-filter worker) :sentinel #'ignore
-                                :stderr stderr)))
-          (funcall callback worker))
-      (when-let* ((process (shepherd-session-process worker)))
-        (when (process-live-p process) (delete-process process)))
+          (setf (shepherd-session-process worker)
+                (make-process :name "shepherd-worker"
+                              :command (shepherd--agent-argv command 'always-ask)
+                              :coding 'utf-8-unix :noquery t :connection-type 'pipe
+                              :filter (shepherd--worker-filter worker)
+                              :sentinel
+                              (if sentinel
+                                  (lambda (process event)
+                                    (when (memq (process-status process) '(exit signal failed closed))
+                                      (funcall (process-filter process) process
+                                               (lambda () (funcall sentinel event)))))
+                                #'ignore)
+                              :stderr stderr))
+          (cons worker stderr))
+      (unless (shepherd-session-process worker)
+        (delete-process stderr)))))
+
+(defun shepherd--stop-worker (resources)
+  "Release the worker and stderr pipe in RESOURCES."
+  (when resources
+    (let ((process (shepherd-session-process (car resources)))
+          (stderr (cdr resources)))
+      (when (process-live-p process) (delete-process process))
       (when (process-live-p stderr) (delete-process stderr)))))
+
+(defun shepherd--call-with-worker (command callback)
+  "Call CALLBACK with a short-lived ACP worker running COMMAND."
+  (let ((resources (shepherd--start-worker command)))
+    (unwind-protect (funcall callback (car resources))
+      (shepherd--stop-worker resources))))
 
 (defun shepherd--worker-initialize-params ()
   "Return initialize params for workers without client capabilities."
@@ -2929,16 +2950,19 @@ This does not change `shepherd-list-timeout' for completion inventory."
     (clientCapabilities . ,(make-hash-table))
     (clientInfo . ((name . "shepherd") (version . "0.1.0")))))
 
-(defun shepherd--initialize-worker (worker deadline)
-  "Initialize WORKER before DEADLINE and return its session capabilities."
-  (let* ((result (shepherd--request-sync
-                  worker "initialize" (shepherd--worker-initialize-params) deadline))
-         (version (alist-get 'protocolVersion result))
+(defun shepherd--worker-session-capabilities (result)
+  "Validate the protocol version and return session capabilities in RESULT."
+  (let* ((version (alist-get 'protocolVersion result))
          (agent (alist-get 'agentCapabilities result))
          (session (and (listp agent) (alist-get 'sessionCapabilities agent))))
     (unless (equal version shepherd--protocol-version)
       (error "Unsupported ACP protocol version: %s" version))
     (when (listp session) session)))
+
+(defun shepherd--initialize-worker (worker deadline)
+  "Initialize WORKER before DEADLINE and return its session capabilities."
+  (shepherd--worker-session-capabilities
+   (shepherd--request-sync worker "initialize" (shepherd--worker-initialize-params) deadline)))
 
 (defun shepherd--worker-supports-p (capabilities method)
   "Return non-nil if CAPABILITIES advertises METHOD with a JSON object."
@@ -2948,24 +2972,9 @@ This does not change `shepherd-list-timeout' for completion inventory."
 
 (defun shepherd-agent-sessions (&optional timeout)
   "Return all stored sessions of the configured agent as a list of plists.
-Use one TIMEOUT for initialization and all pages.  An agent without
+Wait at most TIMEOUT seconds for a fresh inventory.  An agent without
 `session/list' support has no discoverable sessions."
-  (shepherd--agent-sessions (shepherd--snapshot-agent-command) timeout))
-
-(defun shepherd--agent-sessions (command &optional timeout)
-  "Fetch stored sessions for the captured COMMAND before TIMEOUT seconds."
-  (let ((deadline (+ (float-time) (or timeout shepherd-list-timeout))))
-    (shepherd--call-with-worker
-     command
-     (lambda (worker)
-       (when (shepherd--worker-supports-p (shepherd--initialize-worker worker deadline) 'list)
-         (let ((scope (shepherd--name-scope command)) cursor entries)
-           (while (let ((page (shepherd--request-list-page worker cursor deadline)))
-                    (seq-doseq (entry (alist-get 'sessions page))
-                      (unless (and (not command) (shepherd--naming-cwd-p (alist-get 'cwd entry)))
-                        (push (shepherd--recorded-entry entry command scope) entries)))
-                    (setq cursor (shepherd--list-next-cursor page))))
-           (nreverse entries)))))))
+  (shepherd--await-recorded (shepherd--snapshot-agent-command) nil timeout))
 
 (defun shepherd--naming-cwd-p (cwd)
   "Return non-nil when CWD was a temporary workspace for generating a title.
@@ -3106,6 +3115,172 @@ Never fetches: callers on a redisplay path must not spawn a process."
     (when (and snapshot (< (- (float-time) (car snapshot)) shepherd-recorded-cache-seconds))
       snapshot)))
 
+(cl-defstruct (shepherd--recorded-refresh (:constructor shepherd--recorded-refresh-create))
+  worker timer entries deleted-ids titles scope publish background done failure)
+
+(defvar shepherd--recorded-refreshes (make-hash-table :test #'equal)
+  "Inventory jobs keyed by captured agent command.")
+
+(defvar shepherd--recorded-refresh-errors (make-hash-table :test #'equal)
+  "Most recent background inventory failure by agent command.")
+
+(defvar shepherd--recorded-refresh-hook nil
+  "Functions called with the agent command and success flag after a refresh.")
+
+(defun shepherd--record-agent-title-update (session title)
+  "Keep SESSION's new TITLE when replacing an in-flight inventory."
+  (when-let* ((id (shepherd-session-id session))
+              (job (gethash (shepherd-session-agent-command session) shepherd--recorded-refreshes)))
+    (unless (shepherd--recorded-refresh-titles job)
+      (setf (shepherd--recorded-refresh-titles job) (make-hash-table :test #'equal)))
+    (puthash id title (shepherd--recorded-refresh-titles job))))
+
+(defun shepherd--cancel-recorded-refresh (command)
+  "Discard the active inventory job for COMMAND, if any."
+  (when-let* ((job (gethash command shepherd--recorded-refreshes)))
+    ;; Deleting a process can run its sentinel before returning.
+    (remhash command shepherd--recorded-refreshes)
+    (when (shepherd--recorded-refresh-timer job)
+      (cancel-timer (shepherd--recorded-refresh-timer job)))
+    (shepherd--stop-worker (shepherd--recorded-refresh-worker job))
+    t))
+
+(defun shepherd--store-recorded (command entries)
+  "Store complete inventory ENTRIES for COMMAND and return it newest first."
+  (let ((entries (sort entries (lambda (a b) (> (plist-get a :updated) (plist-get b :updated))))))
+    (setf (alist-get command shepherd--recorded-cache nil nil #'equal)
+          (cons (float-time) entries))
+    (remhash command shepherd--recorded-refresh-errors)
+    entries))
+
+(defun shepherd--finish-recorded-refresh (command job failure)
+  "Publish JOB's result for COMMAND, then release the worker."
+  (when (eq job (gethash command shepherd--recorded-refreshes))
+    (let ((publish (shepherd--recorded-refresh-publish job)))
+      (if failure
+          (when publish (puthash command failure shepherd--recorded-refresh-errors))
+        (let ((entries (nreverse (shepherd--recorded-refresh-entries job)))
+              (deleted (shepherd--recorded-refresh-deleted-ids job))
+              (titles (shepherd--recorded-refresh-titles job))
+              (scope (shepherd--recorded-refresh-scope job)))
+          (when deleted
+            (setq entries (cl-delete-if (lambda (entry) (member (plist-get entry :id) deleted))
+                                        entries)))
+          (dolist (entry entries)
+            (let* ((id (plist-get entry :id))
+                   (title (plist-get entry :agent-title)))
+              (when titles
+                (setq title (gethash id titles title)))
+              (setf (plist-get entry :agent-title) title
+                    (plist-get entry :title)
+                    (or (gethash (shepherd--name-key scope id) shepherd--renamed) title ""))))
+          (setf (shepherd--recorded-refresh-entries job)
+                (if publish (shepherd--store-recorded command entries) entries))))
+      (setf (shepherd--recorded-refresh-done job) t
+            (shepherd--recorded-refresh-failure job) failure)
+      ;; Process deletion can dispatch output from other agents.  Their title
+      ;; updates must see the newly committed snapshot.
+      (shepherd--cancel-recorded-refresh command)
+      (when publish
+        (run-hook-with-args 'shepherd--recorded-refresh-hook command (not failure))))))
+
+(defun shepherd--refresh-recorded (&optional force)
+  "Start a non-blocking refresh unless cached history is fresh or loading.
+FORCE bypasses freshness, but joins a request already in flight."
+  (unless (and (not force) (shepherd--recorded-cached))
+    (shepherd--start-recorded-refresh (shepherd--snapshot-agent-command) t t)))
+
+(defun shepherd--start-recorded-refresh (command publish background)
+  "Start or join COMMAND's inventory job, and return it.
+PUBLISH requests a roster snapshot.  BACKGROUND keeps the job running
+if a synchronous caller stops waiting for it."
+  (if-let* ((job (gethash command shepherd--recorded-refreshes)))
+      (progn
+        (when publish (setf (shepherd--recorded-refresh-publish job) t))
+        (when background (setf (shepherd--recorded-refresh-background job) t))
+        job)
+    (let* ((scope (shepherd--name-scope command))
+           (timeout shepherd-list-timeout)
+           (job (shepherd--recorded-refresh-create :scope scope :publish publish
+                                                   :background background))
+           seen-cursors)
+      (puthash command job shepherd--recorded-refreshes)
+      (when publish (remhash command shepherd--recorded-refresh-errors))
+      (cl-labels
+          ((active-p () (eq job (gethash command shepherd--recorded-refreshes)))
+           (finish (failure) (shepherd--finish-recorded-refresh command job failure))
+           (request (method params callback)
+             (setf (shepherd--recorded-refresh-timer job)
+                   (run-at-time timeout nil
+                                (lambda () (finish (format "%s timed out" method)))))
+             (condition-case err
+                 (shepherd--request
+                  (car (shepherd--recorded-refresh-worker job)) method params
+                  (lambda (reply)
+                    (when (active-p)
+                      (cancel-timer (shepherd--recorded-refresh-timer job))
+                      (condition-case err
+                          (funcall callback (shepherd--worker-result method reply))
+                        (error (finish (error-message-string err)))
+                        (quit (finish "Cancelled") (signal (car err) (cdr err)))))))
+               (error (finish (error-message-string err)))
+               (quit (finish "Cancelled") (signal (car err) (cdr err)))))
+           (page (cursor)
+             (request
+              "session/list" (shepherd--session-list-params cursor)
+              (lambda (result)
+                (seq-doseq (entry (alist-get 'sessions (shepherd--session-list-page result)))
+                  (unless (and (not command) (shepherd--naming-cwd-p (alist-get 'cwd entry)))
+                    (push (shepherd--recorded-entry entry command scope)
+                          (shepherd--recorded-refresh-entries job))))
+                (if-let* ((next (shepherd--list-next-cursor result)))
+                    (progn
+                      (when (member next seen-cursors)
+                        (error "Agent repeated a session list cursor"))
+                      (push next seen-cursors)
+                      (page next))
+                  (finish nil))))))
+        (condition-case err
+            (progn
+              (setf (shepherd--recorded-refresh-worker job)
+                    (shepherd--start-worker
+                     command (lambda (event)
+                               (finish (format "Agent process %s" (string-trim event))))))
+              (request "initialize" (shepherd--worker-initialize-params)
+                       (lambda (result)
+                         (if (shepherd--worker-supports-p
+                              (shepherd--worker-session-capabilities result) 'list)
+                             (page nil)
+                           (finish nil)))))
+          (error (finish (error-message-string err)))
+          (quit (shepherd--cancel-recorded-refresh command) (signal (car err) (cdr err)))))
+      job)))
+
+(defun shepherd--await-recorded (command publish timeout)
+  "Wait at most TIMEOUT seconds for COMMAND's shared inventory.
+PUBLISH also updates the cached snapshot on success."
+  (let* ((timeout (or timeout shepherd-list-timeout))
+         (deadline (+ (float-time) timeout))
+         (existing (gethash command shepherd--recorded-refreshes))
+         (job (shepherd--start-recorded-refresh command publish nil)))
+    (unwind-protect
+        (progn
+          (while (and (not (shepherd--recorded-refresh-done job))
+                      (< (float-time) deadline))
+            (accept-process-output nil (min 0.05 (max 0 (- deadline (float-time))))))
+          (unless (shepherd--recorded-refresh-done job)
+            (let ((failure "Session inventory timed out"))
+              (unless (or existing (shepherd--recorded-refresh-background job))
+                (shepherd--finish-recorded-refresh command job failure))
+              (error "%s" failure)))
+          (when-let* ((failure (shepherd--recorded-refresh-failure job)))
+            (error "%s" failure))
+          (shepherd--recorded-refresh-entries job))
+      ;; Leave a list refresh (or an older waiter) alone when this wait ends.
+      (when (and (not existing) (not (shepherd--recorded-refresh-background job))
+                 (eq job (gethash command shepherd--recorded-refreshes)))
+        (shepherd--cancel-recorded-refresh command)))))
+
 (defun shepherd-recorded (&optional refresh)
   "Return the configured agent's stored sessions, newest first.
 Pass REFRESH to bypass the cache.  A failed refresh retains the last list."
@@ -3113,14 +3288,23 @@ Pass REFRESH to bypass the cache.  A failed refresh retains the last list."
       (cdr snapshot)
     (let ((command (shepherd--snapshot-agent-command)))
       (condition-case err
-          (let ((entries (sort (shepherd--agent-sessions command)
-                               (lambda (a b) (> (plist-get a :updated) (plist-get b :updated))))))
-            (setf (alist-get command shepherd--recorded-cache nil nil #'equal)
-                  (cons (float-time) entries))
-            entries)
+          (shepherd--await-recorded command t nil)
         (error
          (message "shepherd: could not list the agent's sessions: %s" (error-message-string err))
          (cdr (shepherd--recorded-snapshot command)))))))
+
+(defun shepherd--worker-result (method reply &optional ignore-error-code)
+  "Return the result of REPLY, or signal an error for METHOD.
+Treat IGNORE-ERROR-CODE as an empty result when supplied."
+  (if-let* ((failure (alist-get 'error reply)))
+      (unless (and ignore-error-code (eql ignore-error-code (alist-get 'code failure)))
+        (let ((data (alist-get 'data failure)))
+          (error "%s failed: %s" method
+                 (or (and (listp data) (alist-get 'details data))
+                     (alist-get 'message failure) failure))))
+    (unless (assq 'result reply)
+      (error "%s failed: missing result" method))
+    (alist-get 'result reply)))
 
 (defun shepherd--request-sync (session method params deadline &optional ignore-error-code)
   "Request METHOD with PARAMS from SESSION and return its result.
@@ -3137,24 +3321,22 @@ When IGNORE-ERROR-CODE is supplied, treat that RPC error as an empty result."
     (unless reply
       (error "%s failed: %s" method
              (or (shepherd-session-last-error session) "no reply before timeout")))
-    (if-let* ((failure (alist-get 'error reply)))
-        (unless (and ignore-error-code (eql ignore-error-code (alist-get 'code failure)))
-          (let ((data (alist-get 'data failure)))
-            (error "%s failed: %s" method
-                   (or (and (listp data) (alist-get 'details data))
-                       (alist-get 'message failure) failure))))
-      (unless (assq 'result reply)
-        (error "%s failed: missing result" method))
-      (alist-get 'result reply))))
+    (shepherd--worker-result method reply ignore-error-code)))
+
+(defun shepherd--session-list-params (cursor)
+  "Return `session/list' parameters continuing at CURSOR, when non-nil."
+  (if cursor `((cursor . ,cursor)) (make-hash-table)))
+
+(defun shepherd--session-list-page (page)
+  "Return PAGE if it contains a stored-session inventory."
+  (unless (vectorp (alist-get 'sessions page))
+    (error "Agent returned no stored-session inventory"))
+  page)
 
 (defun shepherd--request-list-page (worker cursor deadline)
   "Read WORKER's next session list page for CURSOR before DEADLINE."
-  (let ((page (shepherd--request-sync worker "session/list"
-                                      (if cursor `((cursor . ,cursor)) (make-hash-table))
-                                      deadline)))
-    (unless (vectorp (alist-get 'sessions page))
-      (error "Agent returned no stored-session inventory"))
-    page))
+  (shepherd--session-list-page
+   (shepherd--request-sync worker "session/list" (shepherd--session-list-params cursor) deadline)))
 
 (defun shepherd--list-next-cursor (page)
   "Return PAGE's next opaque cursor, or nil at the end of the list."
@@ -3298,6 +3480,8 @@ requires stopping writers first.  Both forget local data only on success."
           (shepherd--stop-session-attachments session-id agent-command)
         (setq shepherd--session-file-cache nil
               shepherd--session-file-stamp 0))
+      (when-let* ((job (gethash agent-command shepherd--recorded-refreshes)))
+        (push session-id (shepherd--recorded-refresh-deleted-ids job)))
       (when-let* ((snapshot (shepherd--recorded-snapshot agent-command)))
         (setcdr snapshot (cl-remove session-id (cdr snapshot)
                                     :key (lambda (entry) (plist-get entry :id)) :test #'equal)))

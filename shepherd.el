@@ -918,28 +918,80 @@ Single-key actions operate on session rows; headings fold with RET or TAB."
 (defvar-local shepherd-list--refresh-timer nil
   "Timer repainting elapsed runtime while a live session is busy.")
 
+(defvar-local shepherd-list--catch-up-timer nil
+  "One-shot redraw scheduled when the list becomes visible.")
+
+(defvar-local shepherd-list--needs-refresh nil
+  "Whether the hidden list should redraw when it is next displayed.")
+
 (defun shepherd-list--stop-refresh-timer ()
   "Cancel and clear this list buffer's runtime repaint timer."
   (when shepherd-list--refresh-timer
     (cancel-timer shepherd-list--refresh-timer)
     (setq shepherd-list--refresh-timer nil)))
 
+(defun shepherd-list--cancel-timers ()
+  "Release this list buffer's redraw timers."
+  (shepherd-list--stop-refresh-timer)
+  (when shepherd-list--catch-up-timer
+    (cancel-timer shepherd-list--catch-up-timer)
+    (setq shepherd-list--catch-up-timer nil)))
+
+(defun shepherd-list--visible-p ()
+  "Return non-nil when this list is shown on any connected terminal."
+  (or (get-buffer-window (current-buffer) 'visible)
+      (cl-some (lambda (window) (eq (frame-visible-p (window-frame window)) t))
+               (get-buffer-window-list (current-buffer) nil t))))
+
 (defun shepherd-list--refresh-tick (buffer)
-  "Repaint cached sessions in the live list BUFFER."
+  "Repaint cached sessions only while the list BUFFER is displayed."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (when (derived-mode-p 'shepherd-list-mode)
-        (shepherd-list--refresh)))))
+        (if (shepherd-list--visible-p)
+            (shepherd-list--refresh)
+          (shepherd-list--stop-refresh-timer))))))
 
 (defun shepherd-list--sync-refresh-timer ()
-  "Keep a single runtime repaint timer only while a session is busy."
-  (if (and (derived-mode-p 'shepherd-list-mode)
+  "Keep a runtime repaint timer only while the list is visible and busy."
+  (if (and (shepherd-list--visible-p)
            (cl-some #'shepherd-busy-p shepherd--sessions))
       (unless shepherd-list--refresh-timer
         (setq shepherd-list--refresh-timer
-              (run-at-time 1 1 #'shepherd-list--refresh-tick
-                           (current-buffer))))
+              (run-at-time 1 1 #'shepherd-list--refresh-tick (current-buffer))))
     (shepherd-list--stop-refresh-timer)))
+
+(defun shepherd-list--redraw-if-visible ()
+  "Redraw this list now or leave it marked for display later."
+  (if (shepherd-list--visible-p)
+      (shepherd-list--refresh)
+    (setq shepherd-list--needs-refresh t)
+    (shepherd-list--stop-refresh-timer)))
+
+(defun shepherd-list--catch-up (buffer)
+  "Redraw BUFFER outside redisplay if it is still visible and stale."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (setq shepherd-list--catch-up-timer nil)
+      (when (and (derived-mode-p 'shepherd-list-mode) shepherd-list--needs-refresh)
+        (shepherd-list--redraw-if-visible)))))
+
+(defun shepherd-list--window-buffer-changed (_window)
+  "Schedule catch-up without changing buffer text during redisplay."
+  (when (and shepherd-list--needs-refresh
+             (not shepherd-list--catch-up-timer)
+             (shepherd-list--visible-p))
+    (setq shepherd-list--catch-up-timer
+          (run-with-timer 0.05 nil #'shepherd-list--catch-up (current-buffer))))
+  (shepherd-list--sync-refresh-timer))
+
+(defun shepherd-list--history-status ()
+  "Return the history loading or failure indicator for this list."
+  (cond
+   ((gethash shepherd-agent-command shepherd--recorded-refreshes)
+    (propertize " Loading history… " 'face 'shadow))
+   ((when-let* ((failure (gethash shepherd-agent-command shepherd--recorded-refresh-errors)))
+      (propertize (concat " History refresh failed: " failure " (g retries) ") 'face 'warning)))))
 
 (define-derived-mode shepherd-list-mode magit-section-mode "shepherd-sessions"
   "Major mode for live and stored shepherd sessions.
@@ -951,10 +1003,14 @@ only a live process; \\[shepherd-delete-session] removes a session from the
 agent's history after confirmation.  \\[describe-mode] shows all actions."
   (shepherd--disable-line-numbers)
   (setq-local truncate-lines t)
-  (add-hook 'kill-buffer-hook #'shepherd-list--stop-refresh-timer nil t)
-  (add-hook 'change-major-mode-hook #'shepherd-list--stop-refresh-timer nil t)
+  (add-hook 'kill-buffer-hook #'shepherd-list--cancel-timers nil t)
+  (add-hook 'change-major-mode-hook #'shepherd-list--cancel-timers nil t)
+  (add-hook 'window-buffer-change-functions #'shepherd-list--window-buffer-changed nil t)
+  ;; A frame can become visible again without changing any window's buffer.
+  (add-hook 'pre-redisplay-functions #'shepherd-list--window-buffer-changed nil t)
   (setq-local header-line-format
-              " RET open/fold  TAB fold  n/p navigate  N new  k stop  d delete  m read  R rename  a approval  s switch  r resume  g refresh  q quit  ? help")
+              '((:eval (shepherd-list--history-status))
+                " RET open/fold  TAB fold  n/p navigate  N new  k stop  d delete  m read  R rename  a approval  s switch  r resume  g refresh  q quit  ? help"))
   (setq-local revert-buffer-function
               (lambda (&rest _) (shepherd-list--refresh))))
 
@@ -1209,6 +1265,7 @@ in this row.  Trailing empty metadata never adds padding or separators."
 
 (defun shepherd-list--refresh ()
   "Redraw cached sessions, preserving selection and group visibility."
+  (setq shepherd-list--needs-refresh nil)
   (let* ((inhibit-read-only t)
          (section-at-entry (magit-current-section))
          (group-at-entry
@@ -1227,7 +1284,9 @@ in this row.  Trailing empty metadata never adds padding or separators."
              (widths (car layout))
              (rows (cdr layout)))
         (if (not groups)
-            (insert "\nNo sessions.  N starts one.\n")
+            (insert (if (shepherd--recorded-fetched-p)
+                        "\nNo sessions.  N starts one.\n"
+                      "\nNo live sessions.  N starts one.\n"))
           (dolist (group groups)
             (insert "\n")
             (magit-insert-section (shepherd-list-group-section (car group))
@@ -1238,9 +1297,7 @@ in this row.  Trailing empty metadata never adds padding or separators."
                       (magit-insert-section (shepherd-list-live-section (cdr entry))
                         (insert row))
                     (magit-insert-section (shepherd-list-stored-section (cdr entry))
-                      (insert row)))))))))
-      (unless (shepherd--recorded-fetched-p)
-        (insert (propertize "\nStored sessions load on g.\n" 'face 'shadow))))
+                      (insert row))))))))))
     ;; Insertion remembers hidden flags; showing the root applies them to
     ;; the newly inserted bodies using Magit's cached visibility state.
     (magit-section-show magit-root-section)
@@ -1379,9 +1436,7 @@ sibling session."
 
 ;;;###autoload
 (defun shepherd-list ()
-  "Show live and stored sessions together, grouped by date.
-Fetch stored history here, from a command, rather than from the redraw
-that runs at every turn boundary."
+  "Show live and cached sessions, then refresh stale history in the background."
   (interactive)
   (let ((buffer (get-buffer-create shepherd-list-buffer-name))
         (source (current-buffer))
@@ -1398,34 +1453,33 @@ that runs at every turn boundary."
           (kill-local-variable 'shepherd-agent-command))))
     (pop-to-buffer buffer)
     (shepherd-list--refresh)
-    (shepherd-list--refresh-stored)))
+    (shepherd--refresh-recorded)))
 
-(defun shepherd-list--refresh-stored ()
-  "Fetch stored history and merge it into the sessions timeline.
-Runs after cached rows are already visible, so a slow agent process does
-not delay the initial display."
-  (when (get-buffer shepherd-list-buffer-name)
-    (message "shepherd: fetching stored sessions…")
-    (shepherd-recorded t)
-    (message nil)
-    (when-let* ((buffer (get-buffer shepherd-list-buffer-name)))
-      (with-current-buffer buffer
-        (when (derived-mode-p 'shepherd-list-mode)
-          (shepherd-list--refresh))))))
+(defun shepherd-list--history-refreshed (command success)
+  "Reflect the finished refresh for COMMAND when this list still uses it."
+  (when-let* ((buffer (shepherd-list-buffer)))
+    (with-current-buffer buffer
+      (when (and (derived-mode-p 'shepherd-list-mode)
+                 (equal command shepherd-agent-command))
+        (when success (shepherd-list--redraw-if-visible))
+        (force-mode-line-update)))))
+
+(add-hook 'shepherd--recorded-refresh-hook #'shepherd-list--history-refreshed)
 
 (defun shepherd-list-refresh ()
-  "Refetch the stored sessions and redraw the list."
+  "Refresh stored sessions in the background, even if the cache is fresh."
   (interactive)
-  (shepherd-list--refresh)
-  (shepherd-list--refresh-stored))
+  (shepherd-list--redraw-if-visible)
+  (shepherd--refresh-recorded t)
+  (force-mode-line-update))
 
 (defun shepherd-refresh-list ()
-  "Refresh the sessions list buffer, if it exists."
+  "Refresh the sessions list from cache when next visible."
   (interactive)
   (when-let* ((buffer (shepherd-list-buffer)))
     (with-current-buffer buffer
       (when (derived-mode-p 'shepherd-list-mode)
-        (shepherd-list--refresh)))))
+        (shepherd-list--redraw-if-visible)))))
 
 ;;;; MCP servers
 
@@ -1795,10 +1849,9 @@ store on attach, or from `shepherd-rename-session', and the buffer name has
 to follow all three."
   (shepherd-transcript-sync-name session)
   (when-let* ((buffer (shepherd-list-buffer)))
-    (when (buffer-live-p buffer)
-      (with-current-buffer buffer
-        (when (derived-mode-p 'shepherd-list-mode)
-          (shepherd-list--refresh)))))
+    (with-current-buffer buffer
+      (when (derived-mode-p 'shepherd-list-mode)
+        (shepherd-list--redraw-if-visible))))
   (dolist (buffer (list (shepherd-session-buffer session)
                        (shepherd-session-activity-buffer session)))
     (when (buffer-live-p buffer)
