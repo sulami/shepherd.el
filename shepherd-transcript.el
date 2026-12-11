@@ -906,6 +906,24 @@ reported snapshots.  Sparse link bindings leave TAB and motion alone."
   (point))
 
 
+(defun shepherd--compact-blank-lines (start end)
+  "Show at most two consecutive blank lines around newly rendered START to END.
+Keep the source intact for copying and streaming.  Only the first two
+lines after a replaced block can become visible again."
+  (save-excursion
+    (goto-char end)
+    (forward-line 2)
+    (let ((limit (point)))
+      (goto-char start)
+      ;; A resumed stream can turn a settled blank line into indentation.
+      (let ((pos (line-beginning-position)))
+        (while (setq pos (text-property-any pos limit 'invisible 'shepherd-spacing))
+          (remove-text-properties pos (next-single-property-change pos 'invisible nil limit)
+                                  '(invisible nil))))
+      (forward-line -2)
+      (while (re-search-forward "^[ \t]*\n[ \t]*\n\\(\\(?:[ \t]*\n\\)+\\)" limit t)
+        (put-text-property (match-beginning 1) (point) 'invisible 'shepherd-spacing)))))
+
 (defun shepherd--render-block (session block &optional buffer)
   "Render BLOCK in BUFFER's projection of SESSION, replacing its old region.
 BUFFER defaults to the current session view, otherwise the conversation.
@@ -982,6 +1000,7 @@ View callbacks choose the buffers; this primitive never dispatches itself."
                            (unless body-start (setq body-start (point)))
                            (when (or (not (string-empty-p text)) (shepherd-block-contents block))
                              (shepherd--insert-body session block text))))
+                        (shepherd--compact-blank-lines start (point))
                         (shepherd--place-markers block start (point) (or body-start start))
                         (setf (shepherd--view-rendered-text block) text)
                         (shepherd--apply-fold block session)))
@@ -1109,6 +1128,7 @@ The rail and its gap repeat on wrapped lines via `wrap-prefix'."
               (save-excursion
                 (goto-char marker)
                 (insert (substring text (length rendered)))
+                (shepherd--compact-blank-lines start (point))
                 (set-marker marker (point)))
               (set-marker-insertion-type (shepherd--view-start block) t)
               (set-marker-insertion-type (shepherd--view-body-start block) t)

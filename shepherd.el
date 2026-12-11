@@ -270,7 +270,7 @@ conversation; a plan received before any prompt appears here instead."
   ;; Set it rather than `add-to-invisibility-spec': that signals when the
   ;; spec is the symbol `t', which is what a fresh `special-mode' buffer
   ;; inherits, and the error would abort the rest of mode setup.
-  (setq-local buffer-invisibility-spec '((shepherd-fold . t)))
+  (setq-local buffer-invisibility-spec '(shepherd-spacing (shepherd-fold . t)))
   ;; Capture the baseline before installing hooks.  A newly opened view is
   ;; rendered at its actual width after `pop-to-buffer'.
   (setq-local shepherd--table-layout-width (shepherd-table-effective-width))
