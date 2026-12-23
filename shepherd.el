@@ -5,7 +5,7 @@
 
 ;; Author: Robin Schroer <git@sulami.xyz>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (magit-section "4.0.0") (markdown-mode "2.7"))
+;; Package-Requires: ((emacs "29.1") (magit "4.7.2") (markdown-mode "2.7"))
 ;; Keywords: tools, processes
 ;; URL: https://github.com/sulami/shepherd.el
 
@@ -1121,12 +1121,12 @@ agent's history after confirmation.  \\[describe-mode] shows all actions."
               (lambda (&rest _) (shepherd-list--refresh))))
 
 (with-eval-after-load 'evil
-  (dolist (mode '(shepherd-list-mode shepherd-review-mode))
+  (dolist (mode '(shepherd-list-mode shepherd-diff-mode shepherd-review-mode))
     (evil-set-initial-state mode 'normal))
   ;; Intercept only this mode's own keys.  Promoting the entire derived
   ;; map would also promote inherited suppression, SPC and search bindings,
   ;; taking ordinary motions and the user's leader away from Evil.
-  (dolist (map (list shepherd-list-mode-map shepherd-review-mode-map))
+  (dolist (map (list shepherd-list-mode-map shepherd-diff-mode-map shepherd-review-mode-map))
     (define-key map [intercept-state] nil)
     (let ((aux (evil-get-auxiliary-keymap map 'normal t t)))
       ;; Unlike `map-keymap', this does not traverse the parent keymap.

@@ -13,10 +13,9 @@
 ;; Two different questions, deliberately kept apart:
 ;;
 ;; 1. What did the agent say it changed?  ACP sends an edit as a whole-file
-;;    snapshot -- `{type: diff, path, oldText, newText}' -- not a patch.  So
-;;    the reported change is rendered by writing both sides to temp buffers
-;;    and running `diff-no-select', which gives a real `diff-mode' buffer to
-;;    read, navigate and refine.
+;;    snapshot -- `{type: diff, path, oldText, newText}' -- not a patch.
+;;    Generate unified hunks from those strings and let Magit display them
+;;    without involving the index, repository or working tree.
 ;;
 ;; 2. What is actually on disk?  `vc-diff' / `magit-status'.  That is the
 ;;    authoritative view of the repository, but it cannot show a snapshot the
@@ -30,6 +29,7 @@
 
 (require 'cl-lib)
 (require 'diff)
+(require 'magit-diff)
 (require 'subr-x)
 (require 'shepherd-core)
 (require 'shepherd-link)
@@ -55,80 +55,120 @@ Nil opens a fresh buffer for every snapshot, preserving earlier diff views."
       (set-buffer-modified-p nil))
     buffer))
 
-(defun shepherd--rewrite-diff-headers (path directory)
-  "Point the diff in the current buffer at PATH relative to DIRECTORY.
-Replace temporary input names with old/new labels for the reported file,
-and make each label open PATH literally, including spaces, # and %."
-  (let ((old-label (if (file-name-absolute-p path) path (concat "a/" path)))
-        (new-label (if (file-name-absolute-p path) path (concat "b/" path)))
-        (inhibit-read-only t))
+(defun shepherd-diff-hunks (old new)
+  "Return unified hunks for OLD and NEW without temporary file headers."
+  (cond
+   ((equal old new) "(no net changes)\n")
+   ((equal (or old "") (or new "")) "(empty file)\n")
+   ((or (string-search "\0" (or old "")) (string-search "\0" (or new "")))
+    "(binary changes)\n")
+   (t
+    (let ((a (shepherd--buffer-with-text " *shepherd-diff-old*" old))
+          (b (shepherd--buffer-with-text " *shepherd-diff-new*" new)))
+      (unwind-protect
+          (with-temp-buffer
+            (diff-no-select a b "-u" t (current-buffer))
+            (goto-char (point-min))
+            (when (or (re-search-forward "^Diff finished (diff error)" nil t)
+                      (not (re-search-forward "^@@ " nil t)))
+              (user-error "Could not compare reported snapshots"))
+            (let ((start (line-beginning-position)))
+              (buffer-substring-no-properties
+               start (if (re-search-forward "^\\(?:$\\|[^@ +\\\\-]\\)" nil t)
+                         (line-beginning-position) (point-max)))))
+        (kill-buffer a)
+        (kill-buffer b))))))
+
+(defun shepherd-diff--move (type forward)
+  "Go to the next visible section of TYPE, backwards unless FORWARD."
+  (let ((pos (if forward (point) (line-beginning-position))) section)
+    (while (and (setq pos (if forward (next-single-property-change pos 'magit-section)
+                            (previous-single-property-change pos 'magit-section)))
+                (not (and (setq section (magit-section-at pos))
+                          (eq (oref section type) type)
+                          (= (oref section start) pos)
+                          (not (magit-section-hidden (oref section parent)))))))
+    (unless pos (user-error "No further %s" type))
+    (magit-section-goto section)))
+
+(defvar-keymap shepherd-diff-mode-map
+  :parent magit-section-mode-map
+  "n" (lambda () (interactive) (shepherd-diff--move 'hunk t))
+  "p" (lambda () (interactive) (shepherd-diff--move 'hunk nil))
+  "]" (lambda () (interactive) (shepherd-diff--move 'file t))
+  "[" (lambda () (interactive) (shepherd-diff--move 'file nil))
+  "TAB" #'magit-section-toggle
+  "D" #'magit-diff-toggle-refine-hunk
+  "q" #'quit-window
+  "<remap> <magit-stage>" #'undefined
+  "<remap> <magit-unstage>" #'undefined
+  "<remap> <magit-apply>" #'undefined
+  "<remap> <magit-discard>" #'undefined)
+
+(define-derived-mode shepherd-diff-mode magit-section-mode "Shepherd Diff"
+  "Read-only Magit sections for agent-reported snapshots."
+  ;; Use Magit's section painting, never its worktree actions or file probes.
+  (setq-local magit-file-section-map nil
+              magit-hunk-section-map nil
+              magit-section-set-visibility-hook nil
+              magit-section-initial-visibility-alist nil
+              magit-diff-adjust-tab-width nil
+              magit-diff-fontify-hunk nil
+              header-line-format " Reported edit   n/p hunk   TAB fold   D refine   q quit"))
+
+(defun shepherd-diff--insert-segment (segment)
+  "Wash only generated hunks from SEGMENT, never reported filenames."
+  (let ((begin (point)))
+    (insert (cdr segment))
+    (put-text-property begin (point) 'shepherd-segment (car segment))
     (save-excursion
-      (goto-char (point-min))
-      (when (re-search-forward "^diff -u [^\n]*$" nil t)
-        (let ((start (match-beginning 0)))
-          (replace-match (format "diff -u %s %s" old-label new-label) t t)
-          (shepherd-link-file-button
-           (+ start 8) (+ start 8 (length old-label)) (list path) directory)
-          (shepherd-link-file-button
-           (+ start 9 (length old-label))
-           (+ start 9 (length old-label) (length new-label))
-           (list path) directory)))
-      (dolist (header (list (cons "---" old-label) (cons "+++" new-label)))
-        (goto-char (point-min))
-        ;; Unified diff timestamps follow a tab, not a space: a filename
-        ;; containing spaces must not be mistaken for its timestamp.
-        (when (re-search-forward
-               (concat "^" (regexp-quote (car header)) " [^\t\n]*") nil t)
-          (let ((start (+ (match-beginning 0) 4))
-                (label (cdr header)))
-            (replace-match (concat (car header) " " label) t t)
-            (shepherd-link-file-button
-             start (+ start (length label)) (list path) directory)))))))
+      (goto-char begin)
+      (magit-wash-sequence #'magit-diff-wash-hunk))))
+
+(defun shepherd-diff-insert-file (path segments prefix &optional preserve)
+  "Insert a Magit file section for PATH with PREFIX and reported SEGMENTS.
+Each segment is (ID . HUNKS).  PRESERVE keeps folds across review redraws."
+  (let* ((magit-section-preserve-visibility (not preserve))
+         (start (point))
+         (label (string-replace "\n" "\\n" path)))
+    (magit-insert-section (magit-file-section path)
+      (magit-insert-heading (propertize (concat prefix label) 'face 'magit-diff-file-heading))
+      (shepherd-diff--insert-segment (car segments))
+      ;; Magit identifies sibling hunks by range.  Give each discontinuous
+      ;; edit its own parent so identical ranges fold independently.
+      (dolist (segment (cdr segments))
+        (magit-insert-section (shepherd-gap (car segment))
+          (magit-insert-heading (propertize "Snapshot gap: separate edit follows" 'face 'shadow))
+          (shepherd-diff--insert-segment segment))))
+    (let ((beg (+ start (length prefix))))
+      (shepherd-link-file-button beg (+ beg (length label)) (list path) default-directory))
+    (put-text-property start (point) 'shepherd-path path)))
 
 (defun shepherd-show-diff (session diff)
-  "Show DIFF, an edit snapshot for SESSION, in `diff-mode'.
-This is the agent's report, not the repository's state; see
-`shepherd-show-repo-diff' for the latter.  File buttons resolve the reported
-path against SESSION's working directory, never against a previous diff."
+  "Show DIFF as reported by SESSION, independent of the working tree."
   (let* ((path (plist-get diff :path))
          (old (plist-get diff :old))
          (new (plist-get diff :new))
-         (directory (file-name-as-directory (shepherd-session-cwd session)))
-         (old-buffer (shepherd--buffer-with-text " *shepherd-diff-old*" old))
-         (new-buffer (shepherd--buffer-with-text " *shepherd-diff-new*" new))
+         (hunks (shepherd-diff-hunks old new))
          (name (format "*shepherd diff: %s*" (file-name-nondirectory path)))
-         (target (if shepherd-diff-reuse-buffer
-                     (get-buffer-create name)
+         (target (if shepherd-diff-reuse-buffer (get-buffer-create name)
                    (generate-new-buffer name))))
-    (unwind-protect
-        (progn
-          (with-current-buffer target
-            (let ((inhibit-read-only t)
-                  (default-directory directory))
-              ;; Erasing also removes buttons from a previously shown call.
-              (erase-buffer)
-              (diff-no-select old-buffer new-buffer "-u" t target))
-            (setq-local default-directory directory)
-            (shepherd--rewrite-diff-headers path directory)
-            ;; A new file has no old side, so say so rather than showing an
-            ;; empty one as if the file used to be blank-and-then-edited.
-            (when (null old)
-              (goto-char (point-min))
-              (let ((inhibit-read-only t)
-                    (start (point)))
-                (insert (propertize
-                         (format "(new file) %s\n\n" (abbreviate-file-name path))
-                         'face 'font-lock-doc-face))
-                (shepherd-link-file-button
-                 (+ start (length "(new file) ")) (- (point) 2)
-                 (list path) directory))))
-          (display-buffer target)
-          (with-current-buffer target
-            (goto-char (point-min))
-            (when (re-search-forward "^@@ " nil t)
-              (beginning-of-line))))
-      (kill-buffer old-buffer)
-      (kill-buffer new-buffer))))
+    (with-current-buffer target
+      (setq-local default-directory (file-name-as-directory (shepherd-session-cwd session)))
+      (shepherd-diff-mode)
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (remove-overlays)
+        (magit-insert-section (magit-section)
+          (shepherd-diff-insert-file path (list (cons nil hunks))
+                                     (cond ((null old) "new file   ")
+                                           ((null new) "deleted    ")
+                                           (t "modified   "))))
+        (goto-char (point-min))
+        (when (re-search-forward "^@@ " nil t) (beginning-of-line))
+        (magit-section-show magit-root-section)
+        (magit-section-update-highlight t)))
+    (display-buffer target)))
 
 (defun shepherd-show-tool-diff (session block)
   "Show an edit snapshot reported by BLOCK in SESSION.

@@ -4,14 +4,12 @@
 ;;; Code:
 
 (require 'shepherd-diff)
-(require 'diff-mode)
 (require 'seq)
 
 (declare-function shepherd--current-session "shepherd" ())
 (defvar-local shepherd-review--session nil)
 (defvar-local shepherd-review--files nil)
 (defvar-local shepherd-review--reviewed nil)
-(defvar-local shepherd-review--folded nil)
 (defvar-local shepherd-review--comments nil)
 
 (defun shepherd-review--reports (session)
@@ -27,46 +25,38 @@
         (push entry (alist-get path reports nil nil #'equal))))
     reports))
 
-(defun shepherd-review--diff (old new)
-  "Return annotated unified hunks comparing OLD and NEW."
-  (let ((a (shepherd--buffer-with-text " *review old*" old))
-        (b (shepherd--buffer-with-text " *review new*" new)))
-    (unwind-protect
-        (with-temp-buffer
-          (diff-no-select a b "-u" t (current-buffer))
-          (let ((inhibit-read-only t) start left right)
-            (goto-char (point-max))
-            (when (re-search-backward "^Diff finished" nil t)
-              (when (looking-at "Diff finished (diff error)")
-                (user-error "Could not compare reported snapshots"))
-              (delete-region (max (point-min) (1- (point))) (point-max)))
-            (goto-char (point-min))
-            (while (not (eobp))
-              (let ((beg (point)) (end (line-end-position)))
-                (cond
-                 ((looking-at "@@ -\\([0-9]+\\)\\(?:,[0-9]+\\)? [+]\\([0-9]+\\)")
-                  (setq start (or start beg)
-                        left (string-to-number (match-string 1))
-                        right (string-to-number (match-string 2)))
-                  (add-text-properties beg end '(face diff-hunk-header shepherd-hunk t)))
-                 ((and start (memq (char-after) '(?+ ?- ?\s)))
-                  (let ((removed (eq (char-after) ?-)) (added (eq (char-after) ?+)))
-                    (add-text-properties
-                     beg end (list 'face (cond (removed 'diff-removed) (added 'diff-added)
-                                               (t 'diff-context))
-                                   'shepherd-location (if removed (format "%d (old)" left)
-                                                        (number-to-string right))))
-                    (unless added (cl-incf left))
-                    (unless removed (cl-incf right))))))
-              (forward-line 1))
-            (if start (buffer-substring start (point-max))
-              (cond ((equal old new) "(no net changes)\n")
-                    ((or (string-search "\0" (or old "")) (string-search "\0" (or new "")))
-                     "(binary changes)\n")
-                    ((equal (or old "") (or new "")) "(empty file)\n")
-                    (t (user-error "No unified hunks returned by diff"))))))
-      (kill-buffer a)
-      (kill-buffer b))))
+(defun shepherd-review--line-number ()
+  "Return the snapshot line number at point using Magit's hunk ranges."
+  (let ((section (magit-section-at (line-beginning-position))))
+    (when (and (magit-hunk-section-p section)
+               (memq (char-after (line-beginning-position)) '(?+ ?- ?\s)))
+      (let ((old (eq (char-after (line-beginning-position)) ?-)))
+        ;; A no-newline marker consumes no line on either side.
+        (- (magit-diff-hunk-line section old)
+           (count-matches "^\\\\" (oref section content) (line-beginning-position)))))))
+
+(defun shepherd-review--find-line (start segment number line)
+  "Find LINE at snapshot NUMBER in SEGMENT between START and point."
+  (let ((end (point)) (old (eq (aref line 0) ?-)))
+    (save-excursion
+      (goto-char start)
+      (catch 'found
+        (while (re-search-forward "^@@ " end t)
+          (let* ((hunk (magit-section-at))
+                 (range (if old (oref hunk from-range) (oref hunk to-range)))
+                 (remaining (- number (car range))))
+            (when (and (equal segment (get-text-property (point) 'shepherd-segment))
+                       (<= 0 remaining) (< remaining (cadr range)))
+              (goto-char (oref hunk content))
+              (while (< (point) (oref hunk end))
+                (when (memq (char-after) (if old '(?- ?\s) '(?+ ?\s)))
+                  (when (zerop remaining)
+                    (throw 'found (and (equal line (buffer-substring-no-properties
+                                                    (point) (line-end-position)))
+                                       (point))))
+                  (cl-decf remaining))
+                (forward-line 1)))))
+        nil))))
 
 (defun shepherd-review--hunks (reports)
   "Combine only continuous REPORTS, excluding intervening edits by others."
@@ -74,66 +64,99 @@
   (let ((old (plist-get (caar reports) :old)) new parts (segment (cdar reports)))
     (pcase-dolist (`(,diff . ,arrival) reports)
       (when (and new (not (equal new (plist-get diff :old))))
-        (push (propertize (shepherd-review--diff old new) 'shepherd-segment segment) parts)
+        (push (cons segment (shepherd-diff-hunks old new)) parts)
         (setq segment arrival)
-        (push "Snapshot gap: separate edit follows\n" parts)
         (setq old (plist-get diff :old)))
       (setq new (plist-get diff :new)))
-    (push (propertize (shepherd-review--diff old new) 'shepherd-segment segment) parts)
-    (string-join (nreverse parts))))
+    (push (cons segment (shepherd-diff-hunks old new)) parts)
+    (nreverse parts)))
 
-(defun shepherd-review--render ()
-  "Render cached hunks, marks and draft feedback without running diff again."
+(defun shepherd-review--annotate (pos drafts)
+  "Show DRAFTS newest first at POS without changing the diff text."
+  (save-excursion
+    (goto-char pos)
+    (let* ((overlay (make-overlay pos (line-end-position)))
+           (draft (car drafts))
+           (anchor (get-text-property 0 'shepherd-anchor draft))
+           (stale (or (= pos (point-min))
+                      (and (nth 2 anchor) (not (magit-hunk-section-p (magit-section-at))))))
+           (text (if stale (substring-no-properties draft) (nth 4 anchor)))
+           (label (if (cdr drafts) (format "%d pending" (length drafts)) "Pending")))
+      (overlay-put overlay 'shepherd-drafts drafts)
+      (overlay-put overlay 'after-string
+                   (propertize (format "   %s%s: %s" label (if stale " (original)" "")
+                                       (truncate-string-to-width (string-replace "\n" " " text) 60 nil nil "…"))
+                               'face 'font-lock-comment-face
+                               'help-echo (mapconcat #'substring-no-properties drafts "\n"))))))
+
+(defun shepherd-review--show-drafts (start drafts)
+  "Place DRAFTS on matching lines, falling back to the file heading at START."
+  (let (previews)
+    (dolist (draft drafts)
+      (pcase-let* ((`(,_ ,segment ,number ,line ,_) (get-text-property 0 'shepherd-anchor draft))
+                   (pos (and number (shepherd-review--find-line start segment number line))))
+        (push draft (alist-get (or pos start) previews))))
+    (pcase-dolist (`(,pos . ,comments) previews)
+      (shepherd-review--annotate pos comments))))
+
+(defun shepherd-review--render (&optional changed)
+  "Redraw the review, reopening CHANGED files."
   (let* ((inhibit-read-only t)
+         (by-file (make-hash-table :test #'equal))
+         unmatched
          (path-at-point (get-text-property (point) 'shepherd-path))
-         (location (get-text-property (line-beginning-position) 'shepherd-location))
+         (number (shepherd-review--line-number))
+         (heading (and (not number) path-at-point (not (member path-at-point changed))
+                       (magit-section-ident (magit-current-section))))
          (segment (get-text-property (line-beginning-position) 'shepherd-segment))
-         (line (buffer-substring-no-properties (line-beginning-position) (line-end-position)))
+         (line (and number (buffer-substring-no-properties
+                            (line-beginning-position) (line-end-position))))
          target)
+    (dolist (draft shepherd-review--comments)
+      (let ((path (car (get-text-property 0 'shepherd-anchor draft))))
+        (if (assoc path shepherd-review--files)
+            (push draft (gethash path by-file))
+          (push draft unmatched))))
     (erase-buffer)
-    (insert (format "%s · %d/%d reviewed · %d pending comments\n\n"
-                    (shepherd-session-label shepherd-review--session)
-                    (length shepherd-review--reviewed) (length shepherd-review--files)
-                    (length shepherd-review--comments)))
-    (unless shepherd-review--files (insert "No reported edits.\n"))
-    (pcase-dolist (`(,path ,_ ,hunks) shepherd-review--files)
-      (let ((start (point)))
-        (insert (propertize (format "[%s] %s\n" (if (member path shepherd-review--reviewed) "x" " ") path)
-                            'face 'bold 'shepherd-file-heading t))
-        (unless (member path shepherd-review--folded) (insert hunks))
-        (put-text-property start (point) 'shepherd-path path)
-        (when (equal path path-at-point)
-          (setq target start)
-          (when location
-            (save-excursion
-              (let ((end (point)))
-                (goto-char start)
-                (while (and (< (point) end) (= target start))
-                  (when (and (equal location (get-text-property (point) 'shepherd-location))
-                             (equal segment (get-text-property (point) 'shepherd-segment))
-                             (equal line (buffer-substring-no-properties (point) (line-end-position))))
-                    (setq target (point)))
-                  (forward-line 1)))))))
-      (insert "\n"))
-    (when shepherd-review--comments
-      (insert (propertize "Pending comments (original lines)\n" 'face 'bold))
-      (dolist (comment (reverse shepherd-review--comments))
-        (insert (propertize (concat comment "\n") 'shepherd-comment comment))))
-    (goto-char (or target (point-min)))))
+    (remove-overlays)
+    (setq magit-section-highlighted-sections nil)
+    (magit-insert-section (magit-section)
+      (magit-insert-heading
+        (format "%s · %d/%d reviewed · %d pending comments"
+                (shepherd-session-label shepherd-review--session)
+                (length shepherd-review--reviewed) (length shepherd-review--files)
+                (length shepherd-review--comments)))
+      ;; Keep drafts accessible even when the agent retracts an entire file.
+      (when unmatched (shepherd-review--annotate (point-min) (nreverse unmatched)))
+      (unless shepherd-review--files (insert "No reported edits.\n"))
+      (pcase-dolist (`(,path ,_ ,segments) shepherd-review--files)
+        (let ((start (point)))
+          (shepherd-diff-insert-file path segments
+                                     (if (member path shepherd-review--reviewed) "[x] " "[ ] ")
+                                     (not (member path changed)))
+          (shepherd-review--show-drafts start (gethash path by-file))
+          (when (equal path path-at-point)
+            (setq target (or (and number (shepherd-review--find-line start segment number line))
+                             start))))))
+    (goto-char (or (when-let* ((section (and heading (magit-get-section heading))))
+                     (oref section start))
+                   target (point-min)))
+    (magit-section-show magit-root-section)
+    (magit-section-update-highlight t)))
 
 (defun shepherd-review-refresh ()
   "Refresh the review, reopening changed files and keeping draft comments."
   (interactive)
-  (let (files unchanged)
+  (let (files unchanged changed)
     (dolist (entry (shepherd-review--reports shepherd-review--session))
       (let* ((path (car entry)) (reports (cdr entry)) (cached (assoc path shepherd-review--files)))
         (if (equal reports (cadr cached))
             (progn (push path unchanged) (push cached files))
+          (push path changed)
           (push (list path reports (shepherd-review--hunks reports)) files))))
     (setq shepherd-review--files (nreverse files)
-          shepherd-review--reviewed (seq-intersection shepherd-review--reviewed unchanged)
-          shepherd-review--folded (seq-intersection shepherd-review--folded unchanged)))
-  (shepherd-review--render))
+          shepherd-review--reviewed (seq-intersection shepherd-review--reviewed unchanged))
+    (shepherd-review--render changed)))
 
 (defun shepherd-review--path ()
   "Return the path at point or signal a user error."
@@ -148,45 +171,56 @@
       (push path shepherd-review--reviewed)))
   (shepherd-review--render))
 
-(defun shepherd-review-toggle-file ()
-  "Fold or expand the current file."
-  (interactive)
-  (let ((path (shepherd-review--path)))
-    (unless (get-text-property (point) 'shepherd-file-heading)
-      (shepherd-review--move 'shepherd-file-heading -1))
-    (if (member path shepherd-review--folded)
-        (setq shepherd-review--folded (delete path shepherd-review--folded))
-      (push path shepherd-review--folded)))
-  (shepherd-review--render))
-
-(defun shepherd-review--move (property direction)
-  "Move to the next PROPERTY heading in DIRECTION."
-  (goto-char (save-excursion
-               (beginning-of-line)
-               (while (progn
-                        (unless (zerop (forward-line direction)) (user-error "No further heading"))
-                        (not (get-text-property (point) property))))
-               (point))))
-
 (defun shepherd-review-comment ()
   "Draft feedback on the current file or diff line."
   (interactive)
   (let* ((path (shepherd-review--path))
-         (loc (get-text-property (line-beginning-position) 'shepherd-location))
+         (number (shepherd-review--line-number))
+         (loc (when number
+                (format (if (eq (char-after (line-beginning-position)) ?-) "%d (old)" "%d")
+                        number)))
          (where (if loc (concat path ":" loc) path))
-         (quote (if loc (format " [%s]" (buffer-substring-no-properties
-                                          (line-beginning-position) (line-end-position))) ""))
+         (line (and number (buffer-substring-no-properties
+                            (line-beginning-position) (line-end-position))))
+         (segment (get-text-property (line-beginning-position) 'shepherd-segment))
          (text (string-trim (read-string (format "Comment on %s: " where)))))
     (when (string-empty-p text) (user-error "Empty comment"))
-    (push (concat where quote ": " text) shepherd-review--comments)
+    (push (propertize (concat where (when line (format " [%s]" line)) ": " text)
+                      'shepherd-anchor (list path segment number line text))
+          shepherd-review--comments)
+    (shepherd-review--render)))
+
+(defun shepherd-review--choose-draft ()
+  "Return the draft on this line, prompting only when there are several."
+  (let ((drafts (get-char-property (line-beginning-position) 'shepherd-drafts)))
+    (cond
+     ((null drafts) (user-error "No pending comment on this line"))
+     ((null (cdr drafts)) (car drafts))
+     (t
+      (let ((choices (cl-loop for draft in drafts for i from 1
+                              collect (cons (format "%d. %s" i (substring-no-properties draft)) draft))))
+        (or (cdr (assoc (completing-read "Comment: " choices nil t) choices))
+            (user-error "Choose a pending comment")))))))
+
+(defun shepherd-review-edit-comment ()
+  "Edit a pending comment on this line without changing its original location."
+  (interactive)
+  (let* ((draft (shepherd-review--choose-draft))
+         (anchor (get-text-property 0 'shepherd-anchor draft))
+         (old (or (nth 4 anchor) draft))
+         (text (string-trim (read-string "Edit comment: " old))))
+    (when (string-empty-p text) (user-error "Empty comment"))
+    (setcar (memq draft shepherd-review--comments)
+            (if anchor
+                (propertize (concat (substring-no-properties draft 0 (- (length old))) text)
+                            'shepherd-anchor (append (butlast anchor) (list text)))
+              text))
     (shepherd-review--render)))
 
 (defun shepherd-review-delete-comment ()
   "Remove the pending comment at point."
   (interactive)
-  (let ((comment (get-text-property (point) 'shepherd-comment)))
-    (unless comment (user-error "Choose a pending comment"))
-    (setq shepherd-review--comments (delq comment shepherd-review--comments)))
+  (setq shepherd-review--comments (delq (shepherd-review--choose-draft) shepherd-review--comments))
   (shepherd-review--render))
 
 (defun shepherd-review-send-comments ()
@@ -198,27 +232,24 @@
     (user-error "Wait for the session to be idle before sending feedback"))
   (unless (shepherd-send-prompt shepherd-review--session
                                 (concat "Review comments on reported snapshots:\n\n"
-                                        (string-join (reverse shepherd-review--comments) "\n")))
+                                        (mapconcat #'substring-no-properties
+                                                   (reverse shepherd-review--comments) "\n")))
     (user-error "Could not send feedback; comments retained"))
   (setq shepherd-review--comments nil)
   (shepherd-review--render))
 
 (defvar-keymap shepherd-review-mode-map
-  :parent special-mode-map
-  "n" (lambda () (interactive) (shepherd-review--move 'shepherd-hunk 1))
-  "p" (lambda () (interactive) (shepherd-review--move 'shepherd-hunk -1))
-  "]" (lambda () (interactive) (shepherd-review--move 'shepherd-file-heading 1))
-  "[" (lambda () (interactive) (shepherd-review--move 'shepherd-file-heading -1))
-  "TAB" #'shepherd-review-toggle-file
+  :parent shepherd-diff-mode-map
   "m" #'shepherd-review-toggle-reviewed
   "c" #'shepherd-review-comment
+  "e" #'shepherd-review-edit-comment
   "d" #'shepherd-review-delete-comment
   "s" #'shepherd-review-send-comments
   "g" #'shepherd-review-refresh)
 
-(define-derived-mode shepherd-review-mode special-mode "Shepherd Review"
+(define-derived-mode shepherd-review-mode shepherd-diff-mode "Shepherd Review"
   "Review reported snapshots.  Killing this buffer discards review state."
-  (setq-local header-line-format " n/p hunk   [/] file   TAB fold   m mark   c comment   d delete   s send   g refresh"))
+  (setq-local header-line-format " n/p hunk  [/] file  TAB fold  c add  e edit  d delete  s send  m mark  g refresh  D refine"))
 
 (defun shepherd-review (&optional session)
   "Open or refresh the review of SESSION's reported edits."

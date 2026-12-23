@@ -5641,13 +5641,13 @@ while a reply arrived — movement they did not cause."
   (or (cl-loop for window in (window-list)
                for buffer = (window-buffer window)
                when (with-current-buffer buffer
-                      (and (derived-mode-p 'diff-mode)
+                      (and (derived-mode-p 'shepherd-diff-mode)
                            (save-excursion
                              (goto-char (point-min))
                              (and (re-search-forward (concat "^-" (regexp-quote removed) "$") nil t)
                                   (re-search-forward (concat "^\\+" (regexp-quote added) "$") nil t)))))
                return buffer)
-      (ert-fail "Expected reported edit was not displayed in diff-mode")))
+      (ert-fail "Expected reported edit was not displayed in a snapshot buffer")))
 
 (defun shepherd-tests--cleanup-tool-view (session directory)
   "Dispose of SESSION and the file/diff buffers owned by its fixture."
@@ -5655,7 +5655,7 @@ while a reply arrived — movement they did not cause."
     (when (or (eq buffer (shepherd-session-buffer session))
               (eq buffer (shepherd-session-activity-buffer session))
               (with-current-buffer buffer
-                (or (and (derived-mode-p 'diff-mode) (equal default-directory directory))
+                (or (and (derived-mode-p 'shepherd-diff-mode) (equal default-directory directory))
                     (and buffer-file-name (string-prefix-p directory buffer-file-name)))))
       (kill-buffer buffer)))
   (delete-directory directory t))
@@ -5790,7 +5790,6 @@ while a reply arrived — movement they did not cause."
           (let ((diff (shepherd-tests--displayed-diff "reported old" "reported new")))
             (with-current-buffer diff
               (goto-char (point-min))
-              (re-search-forward (concat "^" (regexp-quote "+++ ")))
               (search-forward relative)
               (button-activate (button-at (match-beginning 0)))))
           (set-buffer (window-buffer (selected-window)))
