@@ -1326,8 +1326,9 @@ replacement.  Status-only updates must leave the previous parts intact."
       (shepherd--refresh-display session))
      ((equal kind "session_info_update")
       (when-let* ((title (assq 'title update)))
-        (when (shepherd--note-agent-title session (cdr title))
-          (shepherd--notify session))))
+        (let ((changed (shepherd--note-agent-title session (cdr title))))
+          (shepherd--record-agent-title-update session (shepherd-session-agent-title session))
+          (when changed (shepherd--notify session)))))
      ((equal kind "config_option_update")
       ;; The agent changed its own options (model, thinking, mode) rather
       ;; than being told to; the payload carries the full option set.
@@ -2964,7 +2965,6 @@ Retain the agent's title under a local override so clearing it restores the
 agent's latest title.  A null update only clears a title from the agent."
   (let ((title (shepherd--usable-agent-title title))
         (source (shepherd-session-title-source session))
-    (shepherd--record-agent-title-update session title)
         (old (shepherd-session-title session)))
     (setf (shepherd-session-agent-title session) title)
     (when-let* ((entry (shepherd--recorded-find-session session)))

@@ -527,6 +527,17 @@ JSON-RPC reply fragment (result or error) for the session named shared."
       (should (shepherd-inventory-tests--list-contains-p "Cached history"))
       (should-not (shepherd-inventory-tests--list-contains-p "Partial page")))))
 
+(ert-deftest shepherd-inventory-cached-title-does-not-override-fresh-page ()
+  (shepherd-inventory-tests--list-fixture
+    (shepherd-list)
+    (let ((session (shepherd-inventory-tests--list-live directory "one" nil)))
+      (shepherd--note-agent-title session "Cached title")
+      (shepherd-stop session))
+    (shepherd-inventory-tests--list-page directory "first" '(("one" . "Fresh title")))
+    (shepherd-inventory-tests--list-ready directory)
+    (shepherd-inventory-tests--await (shepherd-inventory-tests--list-contains-p "Fresh title"))
+    (should-not (shepherd-inventory-tests--list-contains-p "Cached title"))))
+
 (ert-deftest shepherd-inventory-list-keeps-agent-title-update-between-pages ()
   "A refresh cannot restore old agent titles, including explicitly cleared ones."
   (shepherd-inventory-tests--list-fixture
