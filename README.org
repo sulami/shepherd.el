@@ -1,0 +1,211 @@
+#+title: Shepherd
+#+options: toc:nil
+
+*Coding agents in Emacs, from the first question to the last diff.*
+
+[[#features][Features]] · [[#get-started][Get started]] · [[#keys][Key bindings]] · [[#settings][Settings]] · [[#extensions][Hooks]]
+
+Shepherd speaks [[https://agentclientprotocol.com/][ACP]] over stdio. It defaults to [[https://github.com/can1357/oh-my-pi][oh-my-pi]] (=omp=), but you can
+bring another ACP agent. Emacs owns the processes, so closing a chat buffer
+doesn't interrupt the work.
+
+* Features
+:PROPERTIES:
+:CUSTOM_ID: features
+:END:
+
+** 01 · Ask about the code under point
+
+Put point in a function, on a Flymake diagnostic or in a Magit hunk.
+Run =M-x shepherd-ask= and type your question. Shepherd shows what it'll
+attach before you send. Select a region to choose the exact text yourself.
+
+#+begin_example
+(defun next-page (page)
+  (1+ page))
+
+Shepherd  C-c i  r reply · o open · q dismiss
+If page is nil on the first request, 1+ signals a type error.
+#+end_example
+
+The reply sits below the line without changing the buffer. Ask a follow-up
+with =C-c i r= or open the same conversation with =C-c i o=. Dismiss the
+preview with =C-c i q=. Already know it'll be a longer job? Start with
+=C-u M-x shepherd-ask= to go straight to the full chat.
+
+** 02 · Write a prompt like a commit message
+
+Press =C-c e= in a chat for a dedicated text buffer. Draft a few paragraphs,
+attach an unsaved buffer with =C-c b=, then leave with =C-c C-k= to check a
+detail. Your draft is there when you come back. Send it with =C-c C-c=.
+
+** 03 · Follow several projects at once
+
+=M-x shepherd-list= groups sessions by date. See which agent is working,
+how long it's been running, what it cost and which replies you haven't read.
+Use =M-x shepherd-switch= to jump between live conversations and saved ones.
+
+** 04 · Read the answer first
+
+The conversation shows Markdown, images and a compact activity summary.
+Press =RET= on the summary to inspect that turn's plan, reasoning and tool
+calls in another window. Follow a filename to the source or open the exact
+edit a tool reported, even if the agent has changed the file again since.
+
+** 05 · Review the agent's edits together
+
+Press =C-c R= to see what changed across the session. Shepherd combines
+consecutive edits to each file and shows gaps separately. Use =C-c D= in
+the chat to compare that with the working tree, including your own edits.
+
+#+begin_src diff
+@@ -1,2 +1,2 @@
+ (defun next-page (page)
+-  (1+ page))
++  (1+ (or page 0)))
+#+end_src
+
+Press =c= on the added line and type /Can we cover the first request in a test?/
+Keep reading, mark files reviewed with =m=, then press =s= to send all your
+comments to the idle agent in one prompt. Refresh with =g= after the next
+round. Files with new reports reopen and lose their reviewed marks.
+
+* Get started
+:PROPERTIES:
+:CUSTOM_ID: get-started
+:END:
+
+You'll need Emacs 29.1+, =magit-section= 4+ (included with Magit),
+=markdown-mode= 2.7+ and a configured ACP agent. Install the Emacs dependencies,
+clone this repository, then add this to your init file:
+
+#+begin_src emacs-lisp
+(add-to-list 'load-path "/path/to/shepherd.el")
+(require 'shepherd)
+
+;; Optional global bindings
+(keymap-global-set "C-c a" #'shepherd-ask)
+(keymap-global-set "C-c s" #'shepherd-switch)
+#+end_src
+
+*Before starting a session:* the default omp setup auto-approves tools
+(=yolo=) and gives the agent access to evaluate Lisp in your Emacs.
+Use it only with trusted agents and projects. To ask before shell commands
+and disable the editor bridge, set:
+
+#+begin_src emacs-lisp
+(setq shepherd-approval-mode 'write
+      shepherd-emacs-access nil)
+#+end_src
+
+This still allows file writes. Neither setting sandboxes the agent.
+
+Run =M-x shepherd-new-in-project= and press =C-c C-c= to send your first
+prompt. Project lookup uses Projectile, then project.el, then the current
+directory. Use =M-x shepherd-new= to choose a different directory.
+
+* Key bindings
+:PROPERTIES:
+:CUSTOM_ID: keys
+:END:
+
+** Chat
+
+| Key             | Action                                      |
+|-----------------+---------------------------------------------|
+| C-c C-c         | Send a prompt or complete a slash command   |
+| C-c e           | Compose a longer prompt                     |
+| C-c b / C-c B   | Attach / detach a buffer                    |
+| C-c s           | Take back the queued prompt                 |
+| C-c C-k         | Cancel the turn or reconnect after an error |
+| C-c n / C-c p   | Next / previous prompt                      |
+| C-c A / C-c P   | Inspect turn activity / latest plan         |
+| C-c o           | Visit a file the agent touched              |
+| C-c d / C-c D   | Reported edit / repository diff             |
+| C-c R           | Review the session's reported changes       |
+| C-c m / C-c t   | Change model / thinking level               |
+| C-c M / C-c a   | Change agent mode / omp approval mode       |
+| C-c l           | List sessions                               |
+
+Press =RET= on links, activity summaries and pending questions. Use =TAB=
+to fold tool output. In the composer, =C-c C-c= sends and =C-c C-k= leaves
+the draft for later. Press =C-c e= in the chat to pick it up again.
+
+Attached buffers contribute their accessible text at send time, including
+unsaved edits. The agent can retain that text in history. Slash commands
+leave attachments staged. There's one queue slot per session: sending
+another prompt replaces the queued one.
+
+** Session list and review
+
+| View     | Keys            | Action                                    |
+|----------+-----------------+-------------------------------------------|
+| Sessions | RET / m / ?     | Open / mark read / show help              |
+| Sessions | k / d           | Stop process / permanently delete session |
+| Review   | [ / ]           | Previous / next file                      |
+| Review   | p / n / TAB     | Previous hunk / next hunk / fold file     |
+| Review   | m / g           | Toggle reviewed / refresh                 |
+| Review   | c / d / s       | Comment / delete comment / send feedback  |
+
+Comments keep the original lines after a refresh. Use =q= to leave a review;
+killing its buffer discards marks and unsent comments.
+
+* Settings
+:PROPERTIES:
+:CUSTOM_ID: settings
+:END:
+
+Use =M-x customize-group RET shepherd= or inspect a variable with =C-h v=.
+
+| Variable                    | What it controls                          |
+|-----------------------------+-------------------------------------------|
+| shepherd-agent-command      | Agent argv; nil selects built-in omp       |
+| shepherd-executable         | Path to omp if it isn't on exec-path      |
+| shepherd-extra-arguments    | Extra omp CLI arguments                   |
+| shepherd-permission-action  | Ask, approve once or cancel ACP requests  |
+| shepherd-generate-titles    | Generate chat titles with omp             |
+| shepherd-title-model        | Model for generated titles                |
+| shepherd-finish-sound       | Audible notifications                     |
+| shepherd-diff-reuse-buffer  | Reuse one buffer for edit snapshots        |
+
+For example, to use Gemini CLI instead of omp:
+
+#+begin_src emacs-lisp
+(setq shepherd-agent-command '("gemini" "--acp"))
+#+end_src
+
+Custom agents receive exactly the arguments you specify. History, model
+selection and usage depend on what the agent advertises. For external
+tools, =M-x shepherd-mcp-add= and =M-x shepherd-mcp-remove= configure MCP
+servers for future sessions.
+
+* Extending Shepherd
+:PROPERTIES:
+:CUSTOM_ID: extensions
+:END:
+
+Hook functions receive the session as their first argument. For example:
+
+#+begin_src emacs-lisp
+(defun my-shepherd-finished (session)
+  (message "Turn finished in %s" (shepherd-session-cwd session)))
+
+(add-hook 'shepherd-turn-finished-hook #'my-shepherd-finished)
+#+end_src
+
+| Hook                               | Arguments after the session         |
+|------------------------------------+-------------------------------------|
+| shepherd-turn-started-hook         | None                                |
+| shepherd-turn-finished-hook        | None (includes failed turns)        |
+| shepherd-question-waiting-hook     | None                                |
+| shepherd-permission-requested-hook | ACP request parameters              |
+| shepherd-file-edit-reported-hook   | Snapshot with :path, :old and :new  |
+| shepherd-tool-failed-hook          | Tool block                          |
+| shepherd-cost-threshold-hook       | Amount and currency                 |
+
+Set =shepherd-cost-threshold= to a number to run the cost hook the first
+time a live cost update reaches that amount. It doesn't stop the agent.
+
+* Licence
+
+[[file:LICENSE][GPL-3.0-or-later]]
