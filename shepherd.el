@@ -56,6 +56,10 @@
 (require 'subr-x)
 (require 'display-line-numbers)
 (require 'magit-section)
+(require 'shepherd-inline)
+(require 'shepherd-compose)
+(require 'shepherd-review)
+
 
 (defgroup shepherd nil
   "Run and observe ACP agent sessions from Emacs."
@@ -227,6 +231,8 @@ through their own keymap (and Evil's native button support), so elsewhere
 it keeps its usual behaviour.  Sending is `C-c C-c'; `TAB' opens activity
 summaries or folds marked details."
   "C-c C-c" #'shepherd-send
+  "C-c e"   #'shepherd-compose
+  "C-c R"   #'shepherd-review
   "C-c b"   #'shepherd-attach-buffer
   "C-c B"   #'shepherd-detach-buffer
   "C-c C-k" #'shepherd-stop-turn
@@ -954,11 +960,16 @@ confirmed deletion closes transcript views."
                               name id cwd)))))
             (dolist (buffer (buffer-list))
               (with-current-buffer buffer
-                (when (and (derived-mode-p 'shepherd-mode)
-                           shepherd--session
-                           (equal (shepherd-session-agent-command shepherd--session) agent-command)
-                           (equal (shepherd-session-id shepherd--session) id))
-                  (kill-buffer buffer))))
+                (when shepherd--inline-overlay
+                  (let ((owner (shepherd--inline-session)))
+                    (when (and (equal (shepherd-session-agent-command owner) agent-command)
+                               (equal (shepherd-session-id owner) id))
+                      (shepherd-inline-dismiss))))
+                (let ((owner (cond ((derived-mode-p 'shepherd-review-mode) shepherd-review--session)
+                                   ((derived-mode-p 'shepherd-mode 'shepherd-compose-mode) shepherd--session))))
+                  (when (and owner (equal (shepherd-session-agent-command owner) agent-command)
+                             (equal (shepherd-session-id owner) id))
+                    (kill-buffer buffer)))))
             (unless agent-command
               (shepherd-costs-forget-session id)))
         (shepherd-refresh-list)))))
@@ -1096,19 +1107,21 @@ agent's history after confirmation.  \\[describe-mode] shows all actions."
               (lambda (&rest _) (shepherd-list--refresh))))
 
 (with-eval-after-load 'evil
-  (evil-set-initial-state 'shepherd-list-mode 'normal)
+  (dolist (mode '(shepherd-list-mode shepherd-review-mode))
+    (evil-set-initial-state mode 'normal))
   ;; Intercept only this mode's own keys.  Promoting the entire derived
   ;; map would also promote inherited suppression, SPC and search bindings,
   ;; taking ordinary motions and the user's leader away from Evil.
-  (define-key shepherd-list-mode-map [intercept-state] nil)
-  (let ((aux (evil-get-auxiliary-keymap shepherd-list-mode-map 'normal t t)))
-    ;; Unlike `map-keymap', this does not traverse the parent keymap.
-    (map-keymap-internal
-     (lambda (event binding)
-       (unless (memq event '(normal-state intercept-state override-state))
-         (define-key aux (vector event) binding)))
-     shepherd-list-mode-map))
-  (evil-make-intercept-map shepherd-list-mode-map 'normal t))
+  (dolist (map (list shepherd-list-mode-map shepherd-review-mode-map))
+    (define-key map [intercept-state] nil)
+    (let ((aux (evil-get-auxiliary-keymap map 'normal t t)))
+      ;; Unlike `map-keymap', this does not traverse the parent keymap.
+      (map-keymap-internal
+       (lambda (event binding)
+         (unless (memq event '(normal-state intercept-state override-state))
+           (define-key aux (vector event) binding)))
+       map))
+    (evil-make-intercept-map map 'normal t)))
 
 (defclass shepherd-list-root-section (magit-section) ()
   "Root section of the shepherd sessions list.")

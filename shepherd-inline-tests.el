@@ -1,0 +1,75 @@
+;;; shepherd-inline-tests.el --- Inline conversation tests  -*- lexical-binding: t; -*-
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
+(require 'ert)
+(require 'shepherd)
+
+(ert-deftest shepherd-inline-follow-up-and-promote ()
+  (with-temp-buffer
+    (insert "unsaved source")
+    (let ((session (shepherd-session--create :cwd default-directory :status 'idle
+                                             :id "inline" :title "Ask"))
+          (shepherd-turn-finished-hook nil)
+          (shepherd-generate-titles nil)
+          sent request-id opened)
+      (cl-letf (((symbol-function 'shepherd-start) (lambda (_) session))
+                ((symbol-function 'read-string) (lambda (&rest _) "Why?"))
+                ((symbol-function 'shepherd-transcript-open) (lambda (s) (setq opened s)))
+                ((symbol-function 'shepherd--send-raw)
+                 (lambda (_session request)
+                   (setq request-id (alist-get 'id request)
+                         sent (alist-get 'text (aref (alist-get 'prompt (alist-get 'params request)) 0))))))
+        (shepherd-ask)
+        (should (string-search "unsaved source" sent))
+        (shepherd--append-text session 'answer "First reply")
+        (shepherd--handle-response session request-id '((result . ((stopReason . "end_turn")))))
+        (should (string-match-p "First reply" (overlay-get shepherd--inline-overlay 'after-string)))
+        (shepherd-inline-reply)
+        (should (equal sent "Why?"))
+        (shepherd--append-text session 'reasoning "not shown")
+        (shepherd--append-text session 'answer "Second reply")
+        (should (equal (shepherd--inline-answer session) "Second reply"))
+        (shepherd-inline-open)
+        (should (eq opened session))
+        (should-not shepherd--inline-overlay)
+        (should-not (gethash session shepherd--inline-views))
+        (should (equal (buffer-string) "unsaved source"))
+        (setq opened nil)
+        (shepherd--handle-response session request-id '((result . ((stopReason . "end_turn")))))
+        (shepherd-ask t)
+        (should (eq opened session))
+        (should-not shepherd--inline-overlay)
+        (should (string-search "unsaved source" sent))))))
+
+(ert-deftest shepherd-inline-view-lifetime ()
+  (let ((a (shepherd-session--create)) (b (shepherd-session--create)))
+    (let ((source (generate-new-buffer " *inline source*")))
+      (unwind-protect
+          (with-current-buffer source
+            (insert "example")
+            (shepherd--inline-show a)
+            (should (eq (key-binding (kbd "C-c i r")) #'shepherd-inline-reply))
+            (should-error (shepherd-inline-reply) :type 'user-error)
+            (let ((clone (clone-indirect-buffer nil nil)))
+              (unwind-protect
+                  (with-current-buffer clone
+                    (should-not shepherd--inline-overlay)
+                    (should-not (cl-find a (overlays-in (point-max) (point-max))
+                                         :key (lambda (o) (overlay-get o 'shepherd-session)))))
+                (kill-buffer clone)))
+            (should (eq (shepherd--inline-session) a))
+            (shepherd--inline-show b)
+            (should-not (gethash a shepherd--inline-views))
+            (setf (shepherd-session-permission b) "Run")
+            (shepherd--refresh-display b)
+            (should (string-search "approval" (overlay-get shepherd--inline-overlay 'after-string)))
+            (setf (shepherd-session-permission b) nil
+                  (shepherd-session-status b) 'error (shepherd-session-last-error b) "Offline")
+            (shepherd--inline-refresh b)
+            (should (string-match-p "Offline" (overlay-get shepherd--inline-overlay 'after-string)))
+            (delete-overlay shepherd--inline-overlay))
+        (kill-buffer source)))
+    (should-not (gethash b shepherd--inline-views))))
+
+(provide 'shepherd-inline-tests)
+;;; shepherd-inline-tests.el ends here

@@ -156,6 +156,43 @@ Each function receives the session. Further questions and redraws do not
 run the hook again until all pending questions have been retired."
   :type 'hook)
 
+(defcustom shepherd-turn-started-hook nil
+  "Hook run once when a live turn's prompt has been sent.
+Each function receives the session. It does not run for replayed history,
+prompts that failed to send, or title-generation sessions."
+  :type 'hook)
+
+(defcustom shepherd-file-edit-reported-hook nil
+  "Hook run when a live tool call reports a file edit snapshot.
+Each function receives the session and a plist with :path, :old and :new,
+the same snapshot `shepherd-session-diffs' records. Repeated identical
+snapshots on one tool call run the hook only once."
+  :type 'hook)
+
+(defcustom shepherd-tool-failed-hook nil
+  "Hook run when a live tool call first reports status \"failed\".
+Each function receives the session and the tool's transcript block."
+  :type 'hook)
+
+(defcustom shepherd-permission-requested-hook nil
+  "Hook run when a live agent asks this session for permission.
+Each function receives the session and the ACP request's params alist,
+including its tool call and options. It runs before the configured answer
+policy prompts or replies, even when the policy is automatic."
+  :type 'hook)
+
+(defcustom shepherd-cost-threshold nil
+  "Cumulative cost at which `shepherd-cost-threshold-hook' runs.
+A number in the currency reported by the agent, or nil to disable.
+Each session crosses a given threshold once; replayed usage does not count."
+  :type '(choice (const :tag "Disabled" nil) number))
+
+(defcustom shepherd-cost-threshold-hook nil
+  "Hook run when a live session's reported cost crosses `shepherd-cost-threshold'.
+Each function receives the session, the new cost amount and its currency.
+It runs at most once per session for the configured threshold."
+  :type 'hook)
+
 (defcustom shepherd-generate-titles t
   "Whether the built-in omp integration uses a small model to name a session.
 The first prompt only says what was typed; a generated title says what the
@@ -291,6 +328,7 @@ These agent requests are distinct from our own pending JSON-RPC IDs.")
 Newest first so streaming appends in constant time and the streaming block
 is `(car blocks)'.")
   (next-block-id 0)
+  (edit-sequence 0 :documentation "Arrival order of distinct tool edit reports.")
   (tool-blocks (make-hash-table :test #'equal)
                :documentation "toolCallId -> tool block.
 Progress updates name the call they belong to, so the block is found by id
@@ -363,6 +401,34 @@ Stored here, not on its process, so cleanup survives process completion.")
 
 (defvar shepherd--sessions nil
   "All live sessions, newest last.")
+
+(defvar shepherd--cost-threshold-fired (make-hash-table :test #'eq :weakness 'key)
+  "Sessions mapped to the cost thresholds they have already crossed.")
+
+(defun shepherd--extension-hook-live-p (session)
+  "Return non-nil when SESSION receives events public hooks should see."
+  (and (not (shepherd-session-title-resources session))
+       (not (memq (shepherd-session-status session) '(starting stopped)))))
+
+(defun shepherd--call-extension-hook (hook function &rest args)
+  "Call extension FUNCTION for HOOK with ARGS, isolating its failures.
+A failing extension is reported and does not stop later functions from
+running or unwind into ACP protocol handling."
+  (condition-case err
+      (save-current-buffer (save-match-data (apply function args)))
+    ((error quit)
+     (message "shepherd: %s failed: %s" hook (error-message-string err)))))
+
+(defun shepherd--run-extension-hook (hook &rest args)
+  "Run public extension HOOK with ARGS, isolating each function."
+  (run-hook-wrapped hook (lambda (fn)
+                           (apply #'shepherd--call-extension-hook hook fn args)
+                           nil)))
+
+(defun shepherd--run-live-extension-hook (session hook &rest args)
+  "Run extension HOOK with SESSION and ARGS when SESSION emits live events."
+  (when (shepherd--extension-hook-live-p session)
+    (apply #'shepherd--run-extension-hook hook session args)))
 
 ;;; Executable and process
 
@@ -542,7 +608,11 @@ ACP frames messages by newline, so partial lines are buffered."
             (run-hook-wrapped 'shepherd-question-waiting-hook
                               (lambda (fn)
                                 (if (eq block (shepherd-session-announced-wait session))
-                                    (progn (funcall fn session) nil)
+                                    (progn
+                                      (when (functionp fn)
+                                        (shepherd--call-extension-hook
+                                         'shepherd-question-waiting-hook fn session))
+                                      nil)
                                   t)))
           ((error quit)
            (message "shepherd: could not announce question: %s" (error-message-string err))))))))
@@ -628,17 +698,21 @@ Without SCOPE the connection is gone. Otherwise release the peer's requests."
                                  for option-id = (alist-get 'optionId option)
                                  when (and (equal (alist-get 'kind option) "allow_once")
                                            (stringp option-id))
-                                 return option-id)))
-             (allowed (and once
-                           (or (eq shepherd-permission-action 'approve)
-                               (and (shepherd--ask-permission
-                                     session (alist-get 'title (alist-get 'toolCall params)))
-                                    (not (shepherd-session-cancelling session))))))
-             (outcome (if allowed
-                          `((outcome . "selected") (optionId . ,once))
-                        '((outcome . "cancelled")))))
-        (shepherd--send-raw
-         session `((jsonrpc . "2.0") (id . ,id) (result . ((outcome . ,outcome)))))))))
+                                 return option-id))))
+        (when (and (stringp target)
+                   (equal target (shepherd-session-id session)))
+          (shepherd--run-live-extension-hook
+           session 'shepherd-permission-requested-hook params))
+        (let* ((allowed (and once (not (shepherd-session-cancelling session))
+                             (or (eq shepherd-permission-action 'approve)
+                                 (and (shepherd--ask-permission
+                                       session (alist-get 'title (alist-get 'toolCall params)))
+                                      (not (shepherd-session-cancelling session))))))
+               (outcome (if allowed
+                            `((outcome . "selected") (optionId . ,once))
+                          '((outcome . "cancelled")))))
+          (shepherd--send-raw
+           session `((jsonrpc . "2.0") (id . ,id) (result . ((outcome . ,outcome))))))))))
 
 (defun shepherd--ask-permission (session tool)
   "Ask whether SESSION may run TOOL once.  Return nil on rejection or quit."
@@ -749,9 +823,14 @@ CALLBACK is called with the session once the agent confirms."
          (shepherd--notify session)
          (when callback (funcall callback session)))))))
 
+(defvar shepherd--display-refresh-hook nil
+  "Functions run when a session's display state changes without a turn event.
+Internal hook for views that track non-turn state such as permissions.")
+
 (defun shepherd--refresh-display (session)
   "Refresh SESSION's view status without running the turn hook."
   (shepherd-view-state-changed session)
+  (run-hook-with-args 'shepherd--display-refresh-hook session)
   (dolist (buffer (list (shepherd-session-buffer session)
                        (shepherd-session-activity-buffer session)))
     (when (buffer-live-p buffer)
@@ -1147,18 +1226,35 @@ to truncation.  TEXT is the bounded textual preview."
   "Replace BLOCK's tool CONTENT, recording its diffs in SESSION.
 Call only when the update explicitly contains content, including an empty
 replacement.  Status-only updates must leave the previous parts intact."
-  (pcase-let* ((`(,text ,diffs ,contents) (shepherd--tool-display session content)))
-    (dolist (diff diffs)
-      (when (plist-get diff :path)
-        (shepherd--record-tool-path session block (plist-get diff :path))
-        (setf (shepherd-session-diffs session)
-              (cons diff
-                    (cl-remove (plist-get diff :path)
-                               (shepherd-session-diffs session)
-                               :key (lambda (d) (plist-get d :path))
-                               :test #'equal)))))
+  (pcase-let* ((`(,text ,diffs ,contents) (shepherd--tool-display session content))
+               (previous (copy-sequence (plist-get (shepherd-block-extra block) :ordered-diffs)))
+               (sequence (shepherd-session-edit-sequence session))
+               ;; Overlapping calls can report out of order.  A replacement
+               ;; may retain one file while supplying a new edit to another.
+               (ordered (mapcar (lambda (diff)
+                                  (if-let* ((entry (assoc diff previous)))
+                                      ;; Each prior occurrence can be retained only once.
+                                      (progn (setq previous (delq entry previous)) entry)
+                                    (cons diff (cl-incf (shepherd-session-edit-sequence session)))))
+                                diffs)))
+    (when (or previous ordered)
+      (setf (plist-get (shepherd-block-extra block) :ordered-diffs) ordered))
     (setf (shepherd-block-contents block) contents
           (plist-get (shepherd-block-extra block) :diffs) diffs)
+    (pcase-dolist (`(,diff . ,arrival) ordered)
+      (when-let* (((> arrival sequence)) (path (plist-get diff :path)))
+        (shepherd--record-tool-path session block path)
+        (setf (shepherd-session-diffs session)
+              (cons diff
+                    (cl-remove path
+                               (shepherd-session-diffs session)
+                               :key (lambda (d) (plist-get d :path))
+                               :test #'equal)))
+        (when (and shepherd-file-edit-reported-hook
+                   (shepherd--extension-hook-live-p session)
+                   (not (member diff (plist-get (shepherd-block-extra block) :reported-edits))))
+          (push diff (plist-get (shepherd-block-extra block) :reported-edits))
+          (shepherd--run-extension-hook 'shepherd-file-edit-reported-hook session diff))))
     (shepherd--replace-block-text block (or text ""))))
 
 (defun shepherd--tool-block (session tool-id)
@@ -1280,6 +1376,8 @@ replacement.  Status-only updates must leave the previous parts intact."
         (when tool-id
           (puthash tool-id block (shepherd-session-tool-blocks session)))
         (shepherd--record-tool-locations session block (alist-get 'locations update))
+        (when (equal (shepherd-block-status block) "failed")
+          (shepherd--run-live-extension-hook session 'shepherd-tool-failed-hook block))
         (shepherd-view-block-added session block)))
 
      ((equal kind "tool_call_update")
@@ -1292,8 +1390,12 @@ replacement.  Status-only updates must leave the previous parts intact."
             (shepherd--replace-tool-content session block (alist-get 'content update)))
           (when (assq 'status update)
             (let ((status (alist-get 'status update))
+                  (previous (shepherd-block-status block))
                   (tool-id (alist-get 'toolCallId update)))
               (setf (shepherd-block-status block) status)
+              (when (and (equal status "failed") (not (equal previous "failed")))
+                (shepherd--run-live-extension-hook
+                 session 'shepherd-tool-failed-hook block))
               (when (and tool-id (member status '("completed" "failed"))
                          (shepherd--expire-questions session 'tool tool-id))
                 (shepherd--notify-question-change session))))
@@ -1317,13 +1419,22 @@ replacement.  Status-only updates must leave the previous parts intact."
      ((equal kind "usage_update")
       ;; Cost grows during a turn, so this has to refresh the mode line
       ;; rather than wait for the turn to end.
-      (setf (shepherd-session-cost session)
-            (alist-get 'amount (alist-get 'cost update))
-            (shepherd-session-cost-currency session)
-            (alist-get 'currency (alist-get 'cost update))
-            (shepherd-session-tokens session)
-            (alist-get 'used update))
-      (shepherd--refresh-display session))
+      (let ((amount (alist-get 'amount (alist-get 'cost update)))
+            (currency (alist-get 'currency (alist-get 'cost update))))
+        (setf (shepherd-session-cost session) amount
+              (shepherd-session-cost-currency session) currency
+              (shepherd-session-tokens session)
+              (alist-get 'used update))
+        (when (and (numberp shepherd-cost-threshold)
+                   (numberp amount)
+                   (>= amount shepherd-cost-threshold)
+                   (shepherd--extension-hook-live-p session)
+                   (not (member shepherd-cost-threshold
+                                (gethash session shepherd--cost-threshold-fired))))
+          (push shepherd-cost-threshold (gethash session shepherd--cost-threshold-fired))
+          (shepherd--run-extension-hook
+           'shepherd-cost-threshold-hook session amount currency))
+        (shepherd--refresh-display session)))
      ((equal kind "session_info_update")
       (when-let* ((title (assq 'title update)))
         (let ((changed (shepherd--note-agent-title session (cdr title))))
@@ -2175,7 +2286,8 @@ transcript echo, for a prompt already shown as queued."
     (when sent
       (if no-echo
           (shepherd--activity-for-turn session)
-        (shepherd--start-prompt-block session display)))
+        (shepherd--start-prompt-block session display))
+      (shepherd--run-live-extension-hook session 'shepherd-turn-started-hook))
     ;; The start redraw must see the pending prompt, which is the
     ;; authoritative running signal and enables the elapsed-time display.
     (shepherd--notify session)
@@ -2220,7 +2332,7 @@ handling readable."
   ;; triggers already shows the row highlighted.
   (shepherd--mark-unread session)
   (shepherd--notify session)
-  (run-hook-with-args 'shepherd-turn-finished-hook session)
+  (shepherd--run-live-extension-hook session 'shepherd-turn-finished-hook)
   ;; A held prompt would go out now, while the session is idle -- unless the
   ;; user stopped this turn.  Sending it then would start the next turn the
   ;; instant they asked for the current one to end.  Leaving it queued is no
