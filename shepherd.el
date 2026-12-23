@@ -227,6 +227,8 @@ through their own keymap (and Evil's native button support), so elsewhere
 it keeps its usual behaviour.  Sending is `C-c C-c'; `TAB' opens activity
 summaries or folds marked details."
   "C-c C-c" #'shepherd-send
+  "C-c b"   #'shepherd-attach-buffer
+  "C-c B"   #'shepherd-detach-buffer
   "C-c C-k" #'shepherd-stop-turn
   "C-c C-x" #'shepherd-delete-session
   "C-c m"   #'shepherd-switch-model
@@ -252,9 +254,10 @@ summaries or folds marked details."
 (define-derived-mode shepherd-mode special-mode "shepherd"
   "Major mode for a shepherd session transcript.
 
-The transcript is read-only; type a prompt with \\[shepherd-send].  Output
-streams in while the agent works, and the mode line shows whether the
-session is idle or mid-turn.
+The transcript is read-only; type a prompt with \\[shepherd-send].  Use
+\\[shepherd-attach-buffer] to select buffers for the next prompt and
+\\[shepherd-detach-buffer] to remove them.  Output streams in while the
+agent works, and the mode line shows whether the session is idle or mid-turn.
 
 The conversation shows prompts, answers, questions and a compact activity
 summary.  Press RET on a pending question to answer in the minibuffer.
@@ -554,13 +557,66 @@ it as the buffer's name, a few columns to the left."
   (or shepherd--session
       (user-error "Not a shepherd session buffer")))
 
+(defun shepherd--attachable-buffer-p (candidate)
+  "Return non-nil for a live user buffer or completion CANDIDATE."
+  (let* ((value (if (consp candidate) (car candidate) candidate))
+         (buffer (and value (get-buffer value))))
+    (and (buffer-live-p buffer)
+         (not (string-prefix-p " " (buffer-name buffer)))
+         (not (minibufferp buffer)))))
+
+(defun shepherd--live-prompt-buffers (session)
+  "Return SESSION's staged buffers, requiring review if one was closed."
+  (let ((buffers (shepherd-session-prompt-buffers session)))
+    (unless (cl-every #'buffer-live-p buffers)
+      (setf (shepherd-session-prompt-buffers session)
+            (cl-remove-if-not #'buffer-live-p buffers))
+      (user-error "A closed buffer was detached; review attachments before sending"))
+    buffers))
+
+(defun shepherd-attach-buffer (buffer)
+  "Stage BUFFER as context for the next chat prompt in this session.
+Repeat to attach more buffers.  Sending captures each buffer's accessible
+text, including unsaved edits.  The agent may retain it in session history.
+Slash commands leave the staged buffers alone."
+  (interactive
+   (list (read-buffer "Attach buffer: " nil t #'shepherd--attachable-buffer-p)))
+  (let* ((session (shepherd--current-session))
+         (source (and buffer (get-buffer buffer))))
+    (when (eq (shepherd-session-status session) 'stopped)
+      (user-error "This Shepherd session has stopped"))
+    (unless (shepherd--attachable-buffer-p source)
+      (user-error "Select a live buffer to attach"))
+    (unless (memq source (shepherd-session-prompt-buffers session))
+      (setf (shepherd-session-prompt-buffers session)
+            (append (shepherd-session-prompt-buffers session) (list source))))
+    (message "Attached for the next prompt: %s" (buffer-name source))))
+
+(defun shepherd-detach-buffer ()
+  "Remove a staged buffer from this session's next prompt."
+  (interactive)
+  (let* ((session (shepherd--current-session))
+         (buffers (shepherd--live-prompt-buffers session)))
+    (unless buffers (user-error "No buffers attached to the next prompt"))
+    (let* ((choices (mapcar (lambda (buffer) (cons (buffer-name buffer) buffer)) buffers))
+           (name (completing-read "Detach buffer: " choices nil t)))
+      (when-let* ((source (cdr (assoc name choices))))
+        (setf (shepherd-session-prompt-buffers session) (delq source buffers))
+        (message "Detached: %s" name)))))
+
+(defun shepherd--prompt-label (label names)
+  "Return a minibuffer LABEL that shows the attached buffer NAMES."
+  (if names
+      (format "%s (attached: %s): " label (shepherd--buffer-labels names))
+    (concat label ": ")))
+
 (defun shepherd--read-prompt (session)
   "Read a prompt for SESSION, completing slash commands.
 Only offer the agent's advertised commands when the text starts with `/';
 commands are only meaningful at the start of a prompt."
-  (let ((text (read-string "Prompt: ")))
-    (if (and (not (string-empty-p text))
-             (string-prefix-p "/" text)
+  (let* ((names (mapcar #'buffer-name (shepherd--live-prompt-buffers session)))
+         (text (read-string (shepherd--prompt-label "Prompt" names))))
+    (if (and (shepherd--slash-prompt-p session text)
              (null (cdr (split-string text " " t))))
         (let* ((commands (shepherd-session-commands session))
                (names (mapcar (lambda (c) (plist-get c :name)) commands))
@@ -585,10 +641,34 @@ commands are only meaningful at the start of a prompt."
       text)))
 
 (defun shepherd-send (text)
-  "Send TEXT to the session in the current transcript buffer."
+  "Send TEXT with any staged buffers to the current transcript's session.
+Slash commands are sent unchanged and do not consume staged buffers."
   (interactive
    (list (shepherd--read-prompt (shepherd--current-session))))
-  (shepherd-send-prompt (shepherd--current-session) text))
+  (let* ((session (shepherd--current-session))
+         (buffers (unless (shepherd--slash-prompt-p session text)
+                    (shepherd--live-prompt-buffers session)))
+         (attachments (mapcar (lambda (buffer)
+                                (with-current-buffer buffer
+                                  (cons (buffer-name)
+                                        (buffer-substring-no-properties (point-min) (point-max)))))
+                              buffers)))
+    ;; Submitted snapshots are now owned by the send or queue path.
+    (when buffers (setf (shepherd-session-prompt-buffers session) nil))
+    (shepherd-send-prompt session text nil attachments)))
+
+(defun shepherd-steer-edit ()
+  "Take back and edit the queued prompt, keeping its original buffer snapshots."
+  (interactive)
+  (let* ((session (shepherd--current-session))
+         (queued (shepherd--take-queued-prompt session))
+         (attachments (shepherd--queued-prompt-attachments queued))
+         (edited (read-string (shepherd--prompt-label "Edit queued prompt" (mapcar #'car attachments))
+                              (shepherd--queued-prompt-text queued))))
+    (unless (string-empty-p edited)
+      (when (and attachments (shepherd--slash-prompt-p session edited))
+        (message "Edited slash command will be sent without buffer attachments"))
+      (shepherd-send-prompt session edited (shepherd--queued-prompt-callback queued) attachments))))
 
 (defun shepherd-stop-turn ()
   "Stop the turn running in this buffer, or reconnect an errored session.

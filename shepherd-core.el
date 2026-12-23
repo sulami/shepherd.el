@@ -191,8 +191,8 @@ breakdown read this store; nothing else is authoritative for either."
 (declare-function shepherd-mode "shepherd" ())
 (defvar shepherd--session)
 (declare-function shepherd-list--refresh "shepherd" ())
-(declare-function shepherd-list-buffer "shepherd" ())
 (declare-function shepherd--list-refresh-if-live "shepherd" ())
+(declare-function shepherd-list-buffer "shepherd" ())
 
 (defconst shepherd--protocol-version 1
   "ACP protocol version this client speaks.")
@@ -336,11 +336,12 @@ states read/busy are what the reader needs.")
               :documentation "Non-nil between asking the agent to stop the turn and
 the turn settling.  `session/cancel' is a notification, so nothing is
 awaited; the outstanding `session/prompt' reply is what clears this.")
+  (prompt-buffers nil
+                  :documentation "Live buffers selected as context for the next prompt.")
   (queued-steer nil
-                :documentation "A prompt held while a turn was running.
-ACP has no steering: a second `session/prompt' mid-turn makes omp cancel
-the running turn and start over, so the text is kept here and sent when
-the turn ends.")
+                :documentation "A `shepherd--queued-prompt' held until the session is idle.
+Starting a second `session/prompt' mid-turn would cancel the running turn.")
+  (replayed-prompt nil :documentation "An incomplete user prompt from ACP replay.")
   (settle-timer nil
                 :documentation "Idle timer that finalises the open block once the
 stream goes quiet.  Markdown is only re-parsed when a block has stopped
@@ -784,6 +785,7 @@ and reporting that as a crash would be a lie the user cannot dismiss."
                     (let ((stderr (string-trim (or (shepherd-session-stderr session) ""))))
                       (if (string-empty-p stderr) "" (format ": %s" stderr))))
             (shepherd-session-pending session) (make-hash-table :test #'eq))
+      (shepherd--flush-replayed-prompt session)
       (shepherd--expire-questions session)
       (shepherd--add-notice session (shepherd-session-last-error session))
       (shepherd--notify session))))
@@ -933,6 +935,63 @@ it is set before the row is drawn, because the row shows the marker."
     (shepherd-view-block-added session block)
     (unless queued (shepherd--activity-for-turn session))
     block))
+
+(defconst shepherd--prompt-context-prefix "<!-- shepherd-buffer-context:")
+(defconst shepherd--prompt-context-header
+  (concat "\\`" (regexp-quote shepherd--prompt-context-prefix) "\\([0-9]+\\):\\([0-9]+\\) -->\n"))
+
+(defun shepherd--buffer-label (name)
+  "Quote NAME without turning non-ASCII characters into raw bytes."
+  (decode-coding-string (json-serialize name) 'utf-8))
+
+(defun shepherd--buffer-labels (names)
+  "Quote NAMES for display, escaping newlines in buffer names."
+  (mapconcat #'shepherd--buffer-label names ", "))
+
+(defun shepherd--prompt-display (text attachments)
+  "Return TEXT with names, but not contents, from ATTACHMENTS."
+  (if attachments
+      (concat text "\n\nAttached buffers: "
+              (shepherd--buffer-labels (mapcar #'car attachments)))
+    text))
+
+(defun shepherd--prompt-buffer-parts (attachment)
+  "Return the text parts for ATTACHMENT, a (NAME . SNAPSHOT) pair."
+  (let ((text (cdr attachment)) (width 3) (start 0))
+    (save-match-data
+      (while (string-match "```+" text start)
+        (setq start (match-end 0)
+              width (max width (1+ (- start (match-beginning 0)))))))
+    (let ((fence (make-string width ?`)))
+      (list "\n\nBuffer " (shepherd--buffer-label (car attachment)) ":\n" fence "\n"
+            text (unless (string-suffix-p "\n" text) "\n") fence))))
+
+(defun shepherd--prompt-wire-text (display attachments)
+  "Append ATTACHMENTS to DISPLAY, in a single ACP text block.
+A length prefix identifies this message and its compact display even if a
+history loader splits the text and supplies no message IDs."
+  (if attachments
+      (let* ((parts (mapcan #'shepherd--prompt-buffer-parts attachments))
+             (display-size (length display))
+             (size (seq-reduce (lambda (sum part) (+ sum (length part))) parts display-size)))
+        (apply #'concat (format "%s%d:%d -->\n" shepherd--prompt-context-prefix display-size size)
+               display parts))
+    display))
+
+(defun shepherd--context-header-prefix-p (text)
+  "Return non-nil if TEXT starts an attachment header, even a partial one."
+  (or (string-prefix-p shepherd--prompt-context-prefix text)
+      (string-prefix-p text shepherd--prompt-context-prefix)))
+
+(defun shepherd--context-frame (text)
+  "Return the display bounds and total size encoded in TEXT's header."
+  (save-match-data
+    (when (string-match shepherd--prompt-context-header text)
+      (let* ((start (match-end 0))
+             (display (string-to-number (match-string 1 text)))
+             (size (string-to-number (match-string 2 text))))
+        (when (< 0 display size)
+          (list start (+ start display) (+ start size)))))))
 
 
 (defun shepherd--image-content (content directory &optional resource)
@@ -1097,17 +1156,79 @@ replacement.  Status-only updates must leave the previous parts intact."
   "Return SESSION's block for the tool call TOOL-ID, or nil."
   (gethash tool-id (shepherd-session-tool-blocks session)))
 
+(defun shepherd--flush-replayed-prompt (session)
+  "Display SESSION's accumulated replayed prompt and release its raw text."
+  (when-let* ((prompt (shepherd-session-replayed-prompt session)))
+    (setf (shepherd-session-replayed-prompt session) nil)
+    (let* ((chunks (shepherd--replayed-prompt-chunks prompt))
+           (frame (shepherd--replayed-prompt-frame prompt)))
+      ;; A framed prompt may be interrupted before all its bodies arrive.
+      ;; Show the compact display if we have it, never raw attachment text.
+      (when (or (not (consp frame)) (<= (cadr frame) (shepherd--replayed-prompt-size prompt)))
+        (let ((text (if (cdr chunks) (apply #'concat (nreverse chunks)) (car chunks))))
+          (shepherd--start-prompt-block session (if (consp frame) (substring text (car frame) (cadr frame)) text)))))))
+
+(defun shepherd--replayed-prompt-append (session prompt text)
+  "Append TEXT to PROMPT, finishing it in SESSION when its frame is complete."
+  (let ((frame (shepherd--replayed-prompt-frame prompt))
+        (before (shepherd--replayed-prompt-size prompt)))
+    (cl-incf (shepherd--replayed-prompt-size prompt) (length text))
+    (cond
+     ((consp frame)
+      ;; The frame counts all incoming text but the transcript only needs
+      ;; the prefix, so never keep body-only chunks or join them later.
+      (let ((keep (- (cadr frame) before)))
+        (when (> keep 0)
+          (push (if (< keep (length text)) (substring text 0 keep) text)
+                (shepherd--replayed-prompt-chunks prompt)))))
+     ((eq frame 'header)
+      (let* ((prefix (car (shepherd--replayed-prompt-chunks prompt)))
+             (head (if prefix (concat prefix text) text)))
+        (setq frame (or (shepherd--context-frame head)
+                        (and (not (string-search "\n" head))
+                             (shepherd--context-header-prefix-p head) 'header)))
+        (setf (shepherd--replayed-prompt-frame prompt) frame
+              (shepherd--replayed-prompt-chunks prompt)
+              (list (if (and (consp frame) (< (cadr frame) (length head)))
+                        (substring head 0 (cadr frame))
+                      head)))))
+     (t (push text (shepherd--replayed-prompt-chunks prompt))))
+    (when (or (and (consp frame) (>= (shepherd--replayed-prompt-size prompt) (nth 2 frame)))
+              (and (not frame) (not (shepherd--replayed-prompt-id prompt))))
+      (shepherd--flush-replayed-prompt session))))
+
+(defun shepherd--apply-user-message (session update)
+  "Fold an ACP user message UPDATE into SESSION."
+  (let* ((part (shepherd--content-part (alist-get 'content update) (shepherd-session-cwd session)))
+         (id (and (eq (shepherd-session-status session) 'starting) (alist-get 'messageId update)))
+         (pending (shepherd-session-replayed-prompt session)))
+    (cond
+     ((shepherd-image-p part)
+      (shepherd--flush-replayed-prompt session)
+      (shepherd--append-image session part))
+     ((and (stringp part) (not (string-empty-p part)))
+      (when (and pending (not (equal id (shepherd--replayed-prompt-id pending))))
+        (shepherd--flush-replayed-prompt session)
+        (setq pending nil))
+      (let ((header (and (not pending) (shepherd--context-header-prefix-p part) 'header)))
+        (if (or pending id header)
+            (shepherd--replayed-prompt-append
+             session (or pending (setf (shepherd-session-replayed-prompt session)
+                                       (shepherd--replayed-prompt-create :id id :frame header))) part)
+          (shepherd--start-prompt-block session part)))))))
+
 (defun shepherd--apply-update (session update)
   "Fold UPDATE into SESSION's transcript."
   (let ((kind (alist-get 'sessionUpdate update)))
+    ;; Transcript events need the prompt to own a turn; metadata can arrive
+    ;; between chunks without ending the message.
+    (when (and (shepherd-session-replayed-prompt session)
+               (member kind '("agent_message_chunk" "agent_thought_chunk"
+                              "tool_call" "tool_call_update" "plan")))
+      (shepherd--flush-replayed-prompt session))
     (cond
      ((equal kind "user_message_chunk")
-      (let ((part (shepherd--content-part
-                   (alist-get 'content update) (shepherd-session-cwd session))))
-        (cond
-         ((shepherd-image-p part) (shepherd--append-image session part))
-         ((and (stringp part) (not (string-empty-p part)))
-          (shepherd--start-prompt-block session part)))))
+      (shepherd--apply-user-message session update))
      ((equal kind "agent_message_chunk")
       (let ((part (shepherd--content-part
                    (alist-get 'content update) (shepherd-session-cwd session))))
@@ -1516,6 +1637,7 @@ only data and left the struct pointing at a dead buffer."
   (setf (shepherd-session-status session) 'error
         (shepherd-session-last-error session) reason
         (shepherd-session-pending session) (make-hash-table :test #'eq)
+        (shepherd-session-replayed-prompt session) nil
         (shepherd-session-cancelling session) nil
         (shepherd-session-turn-started session) nil))
 
@@ -1785,6 +1907,7 @@ AUTH-METHODS are available for one authentication attempt on this attachment."
         (cl-labels
             ((on-reply
               (reply)
+              (shepherd--flush-replayed-prompt session)
               (cond
                ((and custom (eql -32000 (alist-get 'code (alist-get 'error reply))))
                 ;; A refused load can leave visible replay behind. Retrying it
@@ -1859,37 +1982,63 @@ commentary for why no file-based signal is trustworthy."
                       (shepherd-session-pending session))
              methods)))
 
-(defun shepherd-send-prompt (session text &optional callback)
+(defun shepherd--slash-prompt-p (session text)
+  "Return non-nil if TEXT starts with a slash command for SESSION."
+  (when (string-prefix-p "/" text)
+    (save-match-data
+      (let ((name (substring text 1 (string-match "[[:space:]]" text))))
+        ;; A path such as /tmp/log has another slash.  An agent can still
+        ;; explicitly advertise a command containing a slash.
+        (or (not (string-search "/" name))
+            (cl-find name (shepherd-session-commands session)
+                     :key (lambda (command) (plist-get command :name)) :test #'equal))))))
+
+(defun shepherd-send-prompt (session text &optional callback attachments)
   "Send TEXT as the next prompt to SESSION, or queue it.
-CALLBACK is called with the session when the turn ends.
+CALLBACK is called with the session when the turn ends.  ATTACHMENTS is a
+list of (buffer name . plain text snapshot) pairs for this prompt only.
+Buffer snapshots are omitted for slash commands.
 
 Before the handshake completes, a prompt is held until the session is
 ready.  During a turn, omp cancels it and starts over on a second
-`session/prompt', so the text is held here and flushed when the turn ends.
-An errored session queues the new text and reconnects before sending it;
+`session/prompt', so the prompt is held here and flushed when the turn ends.
+An errored session queues the new prompt and reconnects before sending it;
 the failed original prompt is never retried.  `shepherd-steer-cancel'
 takes a queued prompt back."
-  (cond
-   ((eq (shepherd-session-status session) 'idle)
-    (shepherd--send-prompt-now session text callback))
-   (t
-    ;; One slot: the newest prompt wins, which is what a single queue entry
-    ;; can honestly promise.  The echo says so rather than silently dropping
-    ;; the earlier text.
-    (when-let* ((queued (shepherd-session-queued-steer session)))
-      (shepherd--drop-queued-echo session)
-      (shepherd--add-notice
-       session (format "replaced a queued prompt: %s" queued)))
-    (setf (shepherd-session-queued-steer session) text)
-    (shepherd--start-prompt-block session text t)
-    (shepherd--notify session)
-    (when (eq (shepherd-session-status session) 'error)
-      (shepherd-restart session (shepherd-session-approval session)))
-    session)))
+  (let* ((status (shepherd-session-status session))
+         (idle (eq status 'idle))
+         (attachments (unless (and attachments (shepherd--slash-prompt-p session text)) attachments)))
+    (when (eq status 'stopped)
+      (user-error "This Shepherd session has stopped"))
+    (or (and idle (shepherd--send-prompt-now session text callback nil attachments))
+        ;; A failed direct write must not lose a submitted buffer snapshot,
+        ;; including one taken back from the queue and edited.
+        (when (or (not idle) attachments)
+          (shepherd--queue-prompt session text attachments callback)
+          (when (eq status 'error)
+            (shepherd-restart session (shepherd-session-approval session)))
+          session))))
 
-(defun shepherd-steer-cancel (session)
-  "Take back the queued prompt for SESSION, returning it.
-The caller re-enters it for editing; nothing is sent."
+(defun shepherd--queue-prompt (session text attachments callback)
+  "Hold TEXT and ATTACHMENTS for SESSION, calling CALLBACK at turn end."
+  ;; One slot: the newest prompt wins.  Quote a displaced prompt in a
+  ;; notice without exposing the text of its attached buffers.
+  (when-let* ((queued (shepherd-session-queued-steer session)))
+    (shepherd--drop-queued-echo session)
+    (shepherd--add-notice session (concat "replaced a queued prompt: "
+                                          (shepherd--queued-prompt-display queued))))
+  (setf (shepherd-session-queued-steer session)
+        (shepherd--queued-prompt-create :text text :attachments attachments :callback callback))
+  (shepherd--start-prompt-block session (shepherd--prompt-display text attachments) t)
+  (shepherd--notify session))
+
+(defun shepherd--queued-prompt-display (queued)
+  "Return the transcript text for QUEUED."
+  (shepherd--prompt-display (shepherd--queued-prompt-text queued)
+                            (shepherd--queued-prompt-attachments queued)))
+
+(defun shepherd--take-queued-prompt (session)
+  "Withdraw SESSION's queued prompt and its provisional echo."
   (let ((queued (shepherd-session-queued-steer session)))
     (unless queued
       (user-error "Nothing queued for this session"))
@@ -1898,14 +2047,10 @@ The caller re-enters it for editing; nothing is sent."
     (shepherd--notify session)
     queued))
 
-(defun shepherd-steer-edit ()
-  "Take back the queued prompt and put it back in the prompt for editing."
-  (interactive)
-  (let* ((session (shepherd--current-session))
-         (text (shepherd-steer-cancel session))
-         (edited (read-string "Edit queued prompt: " text)))
-    (unless (string-empty-p edited)
-      (shepherd-send-prompt session edited))))
+(defun shepherd-steer-cancel (session)
+  "Take back the queued prompt for SESSION and return its display text.
+Nothing is sent.  The returned text includes attachment names, not bodies."
+  (shepherd--queued-prompt-display (shepherd--take-queued-prompt session)))
 
 (defun shepherd--drop-queued-echo (session)
   "Remove the queued prompt's echo from SESSION's transcript.
@@ -1926,7 +2071,7 @@ If the prompt cannot be written, retain both the text and its queued echo."
   (when (and (shepherd-session-queued-steer session)
              (eq (shepherd-session-status session) 'idle)
              (shepherd-session-id session))
-    (let ((text (shepherd-session-queued-steer session))
+    (let ((queued (shepherd-session-queued-steer session))
           (prompt (cl-find-if (lambda (block)
                                 (eq (shepherd-block-extra block) 'queued))
                               (shepherd-session-blocks session)))
@@ -1937,9 +2082,12 @@ If the prompt cannot be written, retain both the text and its queued echo."
         (setf (shepherd-block-extra prompt) nil)
         (shepherd--activate-turn session prompt)
         (shepherd-view-refresh session prompt))
-      (let ((sent (shepherd--send-prompt-now session text nil t)))
+      (let ((sent (shepherd--send-prompt-now
+                   session (shepherd--queued-prompt-text queued)
+                   (shepherd--queued-prompt-callback queued) t
+                   (shepherd--queued-prompt-attachments queued))))
         (unless sent
-          (setf (shepherd-session-queued-steer session) text
+          (setf (shepherd-session-queued-steer session) queued
                 (shepherd-session-turn-prompt session) previous-prompt)
           (when prompt
             (setf (shepherd-block-extra prompt) 'queued
@@ -1948,8 +2096,8 @@ If the prompt cannot be written, retain both the text and its queued echo."
           (shepherd--notify session))
         sent))))
 
-(defun shepherd--send-prompt-now (session text &optional callback no-echo)
-  "Send TEXT to SESSION immediately, which must be idle.
+(defun shepherd--send-prompt-now (session text &optional callback no-echo attachments)
+  "Send TEXT and ATTACHMENTS to SESSION immediately, which must be idle.
 CALLBACK runs when the turn ends.  Split from `shepherd-send-prompt' so the
 queued path can bypass the queue without recursing.  NO-ECHO skips the
 transcript echo, for a prompt already shown as queued."
@@ -1983,25 +2131,27 @@ transcript echo, for a prompt already shown as queued."
       (error
        (message "shepherd: could not generate a session title: %s"
                 (error-message-string err)))))
-  (let ((sent
-         (condition-case err
-             (shepherd--request
-              session "session/prompt"
-              `((sessionId . ,(shepherd-session-id session))
-                (prompt . [((type . "text") (text . ,text))]))
-              (lambda (reply) (shepherd--prompt-replied session reply callback)))
-           (error
-            ;; The turn never started.  Leaving the status at `busy' would
-            ;; reject every later prompt -- `shepherd-send-prompt' only sends
-            ;; while the session is idle -- so the failure is reported and the
-            ;; session goes to `error', which the mode line and list show.
-            (let ((reason (error-message-string err)))
-              (setf (shepherd-session-status session) 'error
-                    (shepherd-session-last-error session) reason
-                    (shepherd-session-turn-started session) nil
-                    (shepherd-session-cancelling session) nil)
-              (message "shepherd (%s): %s" (shepherd--short-name session) reason))
-            nil))))
+  (let* ((display (shepherd--prompt-display text attachments))
+         (sent
+          (condition-case err
+              (shepherd--request
+               session "session/prompt"
+               `((sessionId . ,(shepherd-session-id session))
+                 (prompt . [((type . "text")
+                             (text . ,(shepherd--prompt-wire-text display attachments)))]))
+               (lambda (reply) (shepherd--prompt-replied session reply callback)))
+            (error
+             ;; The turn never started.  Leaving the status at `busy' would
+             ;; reject every later prompt -- `shepherd-send-prompt' only sends
+             ;; while the session is idle -- so the failure is reported and the
+             ;; session goes to `error', which the mode line and list show.
+             (let ((reason (error-message-string err)))
+               (setf (shepherd-session-status session) 'error
+                     (shepherd-session-last-error session) reason
+                     (shepherd-session-turn-started session) nil
+                     (shepherd-session-cancelling session) nil)
+               (message "shepherd (%s): %s" (shepherd--short-name session) reason))
+             nil))))
     ;; The echo is created only once the request is on the wire: one for a
     ;; prompt that never went out would claim a turn that does not exist, and
     ;; nothing would ever retract it.  Recorded here rather than in the
@@ -2010,7 +2160,7 @@ transcript echo, for a prompt already shown as queued."
     (when sent
       (if no-echo
           (shepherd--activity-for-turn session)
-        (shepherd--start-prompt-block session text)))
+        (shepherd--start-prompt-block session display)))
     ;; The start redraw must see the pending prompt, which is the
     ;; authoritative running signal and enables the elapsed-time display.
     (shepherd--notify session)
@@ -2125,6 +2275,8 @@ is still open keeps showing the conversation that happened."
         (shepherd-session-cancelling session) nil
         (shepherd-session-permission session) nil
         (shepherd-session-plan session) nil
+        (shepherd-session-prompt-buffers session) nil
+        (shepherd-session-replayed-prompt session) nil
         (shepherd-session-turn-started session) nil)
   (shepherd--expire-questions session)
   (when-let* ((process (shepherd-session-process session)))
@@ -2716,23 +2868,37 @@ it would cost that session its name for the rest of the Emacs session."
 A stored session usually has no `title' record: omp leaves the field empty
 and interesting names come from a client that generates them.  The first
 thing the user asked is the next best name, and it is already in the file."
-  (let ((lines (split-string (or (shepherd--read-session-head file 0 65536) "")
-                             "\n" t)))
-    (cl-loop for line in lines
-             for record = (condition-case nil
-                              (json-parse-string line :object-type 'alist
-                                                 :null-object nil
-                                                 :false-object nil)
-                            (error nil))
-             when (equal (alist-get 'type record) "message")
-             when (equal (alist-get 'role (alist-get 'message record)) "user")
-             return (shepherd-provisional-title
-                     (mapconcat (lambda (block)
-                                  (or (alist-get 'text block) ""))
-                                (append (alist-get 'content
-                                                   (alist-get 'message record))
-                                        nil)
-                                " ")))))
+  (when (file-regular-p file)
+    (with-temp-buffer
+      ;; JSONL offsets are bytes, including if a window cuts a UTF-8 character.
+      (set-buffer-multibyte nil)
+      (insert-file-contents-literally file nil 0 65536)
+      (let ((limit (point-max))
+            (framed (concat "\"text\"[ \t]*:[ \t]*\"" (regexp-quote shepherd--prompt-context-prefix))))
+        (cl-loop while (< (point) limit)
+                 for start = (point)
+                 for end = (line-end-position)
+                 for record =
+                 (progn
+                   (when (and (= end limit)
+                              (save-excursion (re-search-forward framed end t)))
+                     (save-excursion (shepherd--complete-title-line file))
+                     (setq end (line-end-position)))
+                   (condition-case nil
+                       (json-parse-string (buffer-substring-no-properties start end)
+                                          :object-type 'alist :null-object nil :false-object nil)
+                     (error nil)))
+                 when (equal (alist-get 'type record) "message")
+                 when (equal (alist-get 'role (alist-get 'message record)) "user")
+                 return (shepherd-provisional-title
+                         (mapconcat (lambda (block)
+                                      (let* ((text (or (alist-get 'text block) ""))
+                                             (frame (shepherd--context-frame text)))
+                                        (if (and frame (<= (cadr frame) (length text)))
+                                            (substring text (car frame) (cadr frame))
+                                          text)))
+                                    (alist-get 'content (alist-get 'message record)) " "))
+                 do (forward-line 1))))))
 
 (defun shepherd--title-record (file)
   "Return the non-empty `title' record at FILE's head, or nil."
@@ -2750,8 +2916,8 @@ thing the user asked is the next best name, and it is already in the file."
 (defun shepherd-stored-title (session-id)
   "Return a display name for SESSION-ID from omp's store, or nil.
 Prefers the `title' record omp wrote, and falls back to the first user
-message.  Only the head of the file is read: the record is its first line,
-and these files run to tens of megabytes.
+message.  Only the head of the file is read, plus the rest of an attached
+prompt record if it crosses that boundary.
 
 The fallback matters more than it looks: omp leaves the title empty unless
 something names the session, so a store full of chats otherwise shows as a
@@ -2951,7 +3117,6 @@ This does not change `shepherd-list-timeout' for completion inventory."
 Use one TIMEOUT for initialization and all pages.  An agent without
 `session/list' support has no discoverable sessions."
   (shepherd--agent-sessions (shepherd--snapshot-agent-command) timeout))
-
 (defun shepherd--agent-sessions (command &optional timeout)
   "Fetch stored sessions for the captured COMMAND before TIMEOUT seconds."
   (let ((deadline (+ (float-time) (or timeout shepherd-list-timeout))))
@@ -2966,6 +3131,7 @@ Use one TIMEOUT for initialization and all pages.  An agent without
                         (push (shepherd--recorded-entry entry command scope) entries)))
                     (setq cursor (shepherd--list-next-cursor page))))
            (nreverse entries)))))))
+
 
 (defun shepherd--naming-cwd-p (cwd)
   "Return non-nil when CWD was a temporary workspace for generating a title.
