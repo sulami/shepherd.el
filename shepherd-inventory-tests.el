@@ -467,6 +467,15 @@ JSON-RPC reply fragment (result or error) for the session named shared."
       (should (shepherd-inventory-tests--list-contains-p "First profile"))
       (should-not (shepherd-inventory-tests--list-contains-p "Second profile")))))
 
+(ert-deftest shepherd-inventory-completion-can-extend-default-timeout ()
+  (shepherd-inventory-tests--list-fixture
+    (shepherd-inventory-tests--list-page directory "first" '(("one" . "First")))
+    (let ((shepherd-list-timeout 0.05)
+          (timer (run-at-time 0.2 nil #'shepherd-inventory-tests--list-ready directory)))
+      (unwind-protect
+          (should (equal (plist-get (car (shepherd-agent-sessions 3)) :id) "one"))
+        (cancel-timer timer)))))
+
 (ert-deftest shepherd-inventory-completion-joins-list-refresh ()
   "A synchronous deadline leaves the active list refresh and its pages intact."
   (shepherd-inventory-tests--list-fixture

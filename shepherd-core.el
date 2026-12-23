@@ -2964,8 +2964,8 @@ Retain the agent's title under a local override so clearing it restores the
 agent's latest title.  A null update only clears a title from the agent."
   (let ((title (shepherd--usable-agent-title title))
         (source (shepherd-session-title-source session))
-        (old (shepherd-session-title session)))
     (shepherd--record-agent-title-update session title)
+        (old (shepherd-session-title session)))
     (setf (shepherd-session-agent-title session) title)
     (when-let* ((entry (shepherd--recorded-find-session session)))
       (setf (plist-get entry :agent-title) title
@@ -3382,17 +3382,18 @@ FORCE bypasses freshness, but joins a request already in flight."
   (unless (and (not force) (shepherd--recorded-cached))
     (shepherd--start-recorded-refresh (shepherd--snapshot-agent-command) t t)))
 
-(defun shepherd--start-recorded-refresh (command publish background)
+(defun shepherd--start-recorded-refresh (command publish background &optional wait-timeout)
   "Start or join COMMAND's inventory job, and return it.
 PUBLISH requests a roster snapshot.  BACKGROUND keeps the job running
-if a synchronous caller stops waiting for it."
+if a synchronous caller stops waiting for it.  WAIT-TIMEOUT can extend
+a new job's request budget without shortening it for a joining roster."
   (if-let* ((job (gethash command shepherd--recorded-refreshes)))
       (progn
         (when publish (setf (shepherd--recorded-refresh-publish job) t))
         (when background (setf (shepherd--recorded-refresh-background job) t))
         job)
     (let* ((scope (shepherd--name-scope command))
-           (timeout shepherd-list-timeout)
+           (timeout (max shepherd-list-timeout (or wait-timeout 0)))
            (job (shepherd--recorded-refresh-create :scope scope :publish publish
                                                    :background background))
            seen-cursors)
@@ -3454,7 +3455,7 @@ PUBLISH also updates the cached snapshot on success."
   (let* ((timeout (or timeout shepherd-list-timeout))
          (deadline (+ (float-time) timeout))
          (existing (gethash command shepherd--recorded-refreshes))
-         (job (shepherd--start-recorded-refresh command publish nil)))
+         (job (shepherd--start-recorded-refresh command publish nil timeout)))
     (unwind-protect
         (progn
           (while (and (not (shepherd--recorded-refresh-done job))
