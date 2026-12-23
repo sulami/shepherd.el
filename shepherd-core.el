@@ -345,6 +345,8 @@ The callback is called with the whole response object.")
   (config-options nil
                   :documentation "Config option plists in the order advertised by the agent.
 :options is a list of (VALUE . LABEL) pairs, with group values flattened.")
+  (pending-model nil :documentation "Inline selector or `restore', to apply before the next prompt.")
+  (inline-default nil :documentation "Original model ID to restore on opening the full chat.")
   (agent-capabilities 'unknown
                       :documentation "Initialize result's agentCapabilities, or `unknown' before initialization.")
   (agent-title nil :documentation "Title supplied by the agent, separate from local overrides.")
@@ -803,6 +805,15 @@ Without SCOPE the connection is gone. Otherwise release the peer's requests."
 CALLBACK is called with the session once the agent confirms."
   (unless (eq (shepherd-session-status session) 'idle)
     (user-error "Cannot change options while the session is busy"))
+  (shepherd--request-config-option
+   session id value
+   (lambda (reason)
+     (if reason (message "shepherd: could not set %s: %s" id reason)
+       (shepherd--notify session)
+       (when callback (funcall callback session))))))
+
+(defun shepherd--request-config-option (session id value done)
+  "Request ID = VALUE on SESSION and call DONE with nil or an error string."
   (let* ((option (shepherd-config-option session id))
          (boolean (equal (plist-get option :type) "boolean"))
          (params `((sessionId . ,(shepherd-session-id session))
@@ -816,12 +827,98 @@ CALLBACK is called with the session once the agent confirms."
     (shepherd--request
      session "session/set_config_option" params
      (lambda (reply)
-       (if-let* ((reason (shepherd--reply-error reply)))
-           (message "shepherd: could not set %s: %s" id reason)
-         (shepherd--store-config-options
-          session (alist-get 'configOptions (alist-get 'result reply)))
-         (shepherd--notify session)
-         (when callback (funcall callback session)))))))
+       (let ((reason (shepherd--reply-error reply)))
+         (unless reason
+           (shepherd--store-config-options
+            session (alist-get 'configOptions (alist-get 'result reply))))
+         (funcall done reason))))))
+
+(defun shepherd--model-fallback (session target restore reason)
+  "Explain why SESSION could not select TARGET and avoid sending on failed RESTORE."
+  (when restore
+    (setf (shepherd-session-inline-default session) nil))
+  (let ((text (format "Could not switch to %s: %s" target reason)))
+    (if restore
+        (shepherd--add-notice
+         session (concat text ". Check the model before sending."
+                         (when (shepherd-session-queued-steer session)
+                           (concat " Queued prompt not sent: " (shepherd-steer-cancel session)))))
+      (message "shepherd: %s; keeping the session model" text))))
+
+(defun shepherd--model-commands-ready (session)
+  "Release SESSION's initial prompt when omp advertises commands or times out."
+  (when (eq (shepherd-session-status session) 'waiting-model)
+    (setf (shepherd-session-status session) 'idle)
+    (when (and (shepherd-session-pending-model session) (not (shepherd-session-commands session)))
+      (shepherd--model-fallback session (shepherd-session-pending-model session) nil "no commands advertised")
+      (setf (shepherd-session-pending-model session) nil))
+    (shepherd--notify session)
+    (shepherd--flush-queued session)))
+
+(defun shepherd--apply-pending-model (session)
+  "Apply SESSION's pending model choice before releasing queued work.
+The omp /switch command resolves roles without changing persisted defaults.
+Other agents must advertise both model IDs so the change is reversible."
+  (let* ((pending (shepherd-session-pending-model session))
+         (restore (eq pending 'restore))
+         (target (if restore (shepherd-session-inline-default session) pending))
+         (current (shepherd-current-model session))
+         (custom (shepherd-session-agent-command session))
+         (option (shepherd-config-option-for-category session "model" "model"))
+         (choices (plist-get option :options)))
+    (setf (shepherd-session-pending-model session) nil)
+    (when (and restore (equal current target))
+      (setf (shepherd-session-inline-default session) nil))
+    (when (and target (not (equal current target)))
+      (cond
+       ((not (stringp current))
+        (shepherd--model-fallback session target restore "no current model advertised"))
+       ;; omp sends available_commands_update shortly after session/new.
+       ;; Never submit an unadvertised slash command as a user question.
+       ((and (not custom) (not restore) (null (shepherd-session-commands session)))
+        (setf (shepherd-session-pending-model session) target
+              (shepherd-session-status session) 'waiting-model)
+        (run-at-time 1 nil #'shepherd--model-commands-ready session))
+       ((if custom
+            (and (assoc current choices) (assoc target choices))
+          (cl-find "switch" (shepherd-session-commands session)
+                   :key (lambda (cmd) (plist-get cmd :name)) :test #'equal))
+        (unless restore (setf (shepherd-session-inline-default session) current))
+        ;; A disconnect drops the request callback.  Keep the restore gate
+        ;; until a reply arrives, so reconnect cannot release queued work.
+        (when restore (setf (shepherd-session-pending-model session) 'restore))
+        (setf (shepherd-session-status session) 'switching)
+        (cl-labels ((finish (reason)
+                      (when restore (setf (shepherd-session-pending-model session) nil))
+                      (if-let* ((failure (or reason (and (or custom restore)
+                                                         (not (equal target (shepherd-current-model session)))
+                                                         "model not confirmed"))))
+                          (shepherd--model-fallback session target restore failure)
+                        (when restore (setf (shepherd-session-inline-default session) nil)))
+                      (setf (shepherd-session-status session) 'idle)
+                      ;; Promotion may have happened while switching.
+                      (shepherd--notify session)
+                      (shepherd--flush-queued session)))
+          (condition-case err
+              (if custom
+                  (shepherd--request-config-option session (plist-get option :id) target #'finish)
+                (shepherd--request
+                 session "session/prompt"
+                 `((sessionId . ,(shepherd-session-id session))
+                   (prompt . [((type . "text") (text . ,(concat "/switch " target)))]))
+                 (lambda (reply) (finish (shepherd--reply-error reply)))))
+            (error (finish (error-message-string err))))))
+       (t (shepherd--model-fallback session target restore "not advertised by agent"))))))
+
+(defun shepherd--promote-model (session)
+  "Retire SESSION's inline override, waiting for an active turn to finish."
+  (when (and (not (eq (shepherd-session-pending-model session) 'restore))
+             (or (shepherd-session-pending-model session) (shepherd-session-inline-default session)))
+    (setf (shepherd-session-pending-model session)
+          (and (shepherd-session-inline-default session) 'restore))
+    (pcase (shepherd-session-status session)
+      ('waiting-model (shepherd--model-commands-ready session))
+      ('idle (shepherd--notify session)))))
 
 (defvar shepherd--display-refresh-hook nil
   "Functions run when a session's display state changes without a turn event.
@@ -1339,6 +1436,13 @@ replacement.  Status-only updates must leave the previous parts intact."
     (cond
      ((equal kind "user_message_chunk")
       (shepherd--apply-user-message session update))
+     ((and (eq (shepherd-session-status session) 'switching)
+           (not (shepherd-session-agent-command session))
+           (equal kind "agent_message_chunk"))
+      ;; omp reports /switch results as text, not as a conversation turn.
+      (when-let* ((text (alist-get 'text (alist-get 'content update))))
+        (unless (string-prefix-p "Session-only model:" text)
+          (shepherd--add-notice session text))))
      ((equal kind "agent_message_chunk")
       (let ((part (shepherd--content-part
                    (alist-get 'content update) (shepherd-session-cwd session))))
@@ -1415,7 +1519,8 @@ replacement.  Status-only updates must leave the previous parts intact."
             (mapcar (lambda (command)
                       (list :name (alist-get 'name command)
                             :description (alist-get 'description command)))
-                    (append (alist-get 'availableCommands update) nil))))
+                    (append (alist-get 'availableCommands update) nil)))
+      (shepherd--model-commands-ready session))
      ((equal kind "usage_update")
       ;; Cost grows during a turn, so this has to refresh the mode line
       ;; rather than wait for the turn to end.
@@ -2102,11 +2207,9 @@ AUTH-METHODS are available for one authentication attempt on this attachment."
   "Return non-nil when SESSION is mid-turn.
 A prompt request is in flight exactly while a turn runs; see the file
 commentary for why no file-based signal is trustworthy."
-  (cl-some (lambda (entry) (string= (car entry) "session/prompt"))
-           (let (methods)
-             (maphash (lambda (_id pair) (push pair methods))
-                      (shepherd-session-pending session))
-             methods)))
+  (and (not (eq (shepherd-session-status session) 'switching))
+       (cl-loop for entry being the hash-values of (shepherd-session-pending session)
+                thereis (equal (car entry) "session/prompt"))))
 
 (defun shepherd--slash-prompt-p (session text)
   "Return non-nil if TEXT starts with a slash command for SESSION."
@@ -2526,6 +2629,9 @@ one way to say \"I have seen all of these\" in a single command."
 The hook receives the buffer it should update and is run in it, but the
 view is optional: with no window open there is nothing to redraw, and the
 process keeps writing to blocks regardless."
+  (when (and (shepherd-session-pending-model session)
+             (eq (shepherd-session-status session) 'idle))
+    (shepherd--apply-pending-model session))
   (shepherd-view-state-changed session)
   (let ((buffer (shepherd-session-buffer session)))
     (if (buffer-live-p buffer)

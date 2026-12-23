@@ -5,10 +5,22 @@
 
 (require 'shepherd-core)
 (require 'shepherd-context)
+(require 'shepherd-table)
+(require 'shepherd-transcript)
 (require 'subr-x)
 
 (declare-function shepherd-project-root "shepherd" (&optional directory))
 (declare-function shepherd-transcript-open "shepherd" (session &optional display))
+
+(defcustom shepherd-inline-model 'auto
+  "Model for new inline questions and replies.
+`auto' uses @smol with built-in omp and the default with other agents.
+A string names an omp selector or an advertised ACP model ID.  Nil keeps
+the normal model.  Opening the transcript restores the original model."
+  :type '(choice (const :tag "Use omp's @smol when supported" auto)
+                 (const :tag "Keep the default" nil)
+                 (string :tag "Model selector"))
+  :group 'shepherd)
 
 (defvar-local shepherd--inline-overlay nil
   "The current buffer's inline conversation, if any.")
@@ -53,10 +65,7 @@
 (defun shepherd-inline-open ()
   "Continue the inline conversation in its full transcript."
   (interactive)
-  (let ((session (shepherd--inline-session))
-        (source (current-buffer)))
-    (shepherd-transcript-open session)
-    (with-current-buffer source (shepherd-inline-dismiss))))
+  (shepherd-transcript-open (shepherd--inline-session)))
 
 (defun shepherd--inline-answer (session)
   "Collect just the last turn's visible text in SESSION, in display order."
@@ -65,18 +74,49 @@
         parts)
     (while (and blocks (not (eq (car blocks) prompt)))
       (let ((block (pop blocks)))
-        (when (memq (shepherd-block-kind block) '(answer notice))
-          (push (shepherd-block-text block) parts))))
+        (pcase (shepherd-block-kind block)
+          ('answer
+           ;; Render before clipping so a fence or emphasis span can end
+           ;; outside the preview.  Only the transcript needs live buttons.
+           (let ((text (shepherd-block-text block)))
+             (unless (string-empty-p text)
+               (push (car (shepherd--markdown text)) parts))))
+          ('notice (push (shepherd-block-text block) parts)))))
     (let ((answer (string-trim (string-join parts "\n"))))
-      (cond ((string-empty-p answer) "No text reply. Open the transcript for details.")
-            ((string-match "\\`\\(?:[^\n]*\n\\)\\{12\\}" answer)
-             (concat (substring answer 0 (match-end 0)) "… more in transcript"))
-            (t answer)))))
+      (if (string-empty-p answer) "No text reply. Open the transcript for details." answer))))
+
+(defun shepherd--inline-wrap (text width &optional limit)
+  "Wrap rendered TEXT at WIDTH columns, preserving explicit line breaks.
+Stop after LIMIT lines when supplied.  Only edit a copy: the source buffer
+may truncate lines, and the transcript must keep its original formatting."
+  (with-temp-buffer
+    (insert text)
+    (goto-char (point-min))
+    (while (and (not (eobp)) (or (not limit) (> limit 0)))
+      (let ((start (point)))
+        (when (and (> (move-to-column width) width) (> (point) (1+ start)))
+          (backward-char))
+        (if (eolp) (forward-line 1)
+          ;; Keep indentation with its first word and split oversized tokens.
+          (let ((edge (point)))
+            (unless (looking-at-p "[ \t]") (skip-chars-backward "^ \t" start))
+            (skip-chars-backward " \t" start)
+            (if (= start (point)) (goto-char edge)
+              (delete-region (point) (progn (skip-chars-forward " \t") (point)))))
+          (if (eolp) (forward-line 1) (insert "\n"))))
+      (when limit (cl-decf limit)))
+    (if (eobp) (buffer-string)
+      (concat (buffer-substring (point-min) (point))
+              (truncate-string-to-width "… more in transcript" width)))))
 
 (defun shepherd--inline-refresh (session)
   "Update SESSION's inline view on state changes, not every token."
-  (when-let* ((overlay (gethash session shepherd--inline-views)))
-    (let ((text (cond
+  (when-let* ((overlay (gethash session shepherd--inline-views))
+              (shepherd--render-buffer (overlay-buffer overlay)))
+    (let* ((shepherd--render-prefix-width 0)
+           (shepherd-table-max-width 80)
+           (width (shepherd-table-effective-width shepherd--render-buffer))
+           (text (cond
                  ((shepherd-session-questions session) "Question pending. Open the transcript to answer.")
                  ((shepherd-session-permission session) "Waiting for approval…")
                  (t (pcase (shepherd-session-status session)
@@ -86,10 +126,15 @@
                       ('idle (if (shepherd-session-queued-steer session) "Queued…"
                                (shepherd--inline-answer session)))
                       (_ "Starting…"))))))
-      (overlay-put overlay 'after-string
-                   (concat (propertize "\nShepherd  " 'face 'bold)
-                           (propertize "C-c i  r reply · o open · q dismiss\n" 'face 'shadow)
-                           (propertize text 'face 'font-lock-doc-face))))))
+      (setq text (shepherd--inline-wrap text width 12))
+      (let* ((header (concat (propertize "Shepherd  " 'face 'bold)
+                             (when-let* ((model (shepherd-model-label session)))
+                               (propertize (concat model "  ") 'face 'shadow))
+                             (propertize "C-c i  r reply · o open · q dismiss" 'face 'shadow)))
+             (preview (concat "\n" (shepherd--inline-wrap header width) "\n" text)))
+        (add-face-text-property (- (length preview) (length text)) (length preview)
+                                'font-lock-doc-face t preview)
+        (overlay-put overlay 'after-string preview)))))
 
 (add-hook 'shepherd-turn-hook #'shepherd--inline-refresh)
 (add-hook 'shepherd--display-refresh-hook #'shepherd--inline-refresh)
@@ -134,6 +179,13 @@ A new preview replaces the previous one without stopping its session."
          (text (shepherd--inline-read
                 (if context (format "Ask (%s): " (car context)) "Ask: ")))
          (session (shepherd-start (shepherd-project-root))))
+    (unless full
+      (setf (shepherd-session-pending-model session)
+            (if (eq shepherd-inline-model 'auto)
+                (unless (shepherd-session-agent-command session) "@smol")
+              shepherd-inline-model))
+      (when (eq (shepherd-session-status session) 'idle)
+        (shepherd--apply-pending-model session)))
     (shepherd-send-prompt session text nil (and context (list context)))
     (if full (shepherd-transcript-open session)
       (shepherd--inline-show session))))

@@ -414,6 +414,10 @@ DISPLAY is the action passed to `pop-to-buffer'; nil uses
 passes `shepherd-other-window-display-action' to show the transcript in
 another window, so the row you clicked stays visible and a second click
 opens another session instead of replacing the first."
+  (when-let* ((overlay (gethash session shepherd--inline-views))
+              (source (overlay-buffer overlay)))
+    (with-current-buffer source (shepherd-inline-dismiss)))
+  (shepherd--promote-model session)
   (let ((buffer (shepherd-session-buffer session)))
     (unless (buffer-live-p buffer)
       (setq buffer (generate-new-buffer
