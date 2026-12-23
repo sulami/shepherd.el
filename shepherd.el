@@ -33,6 +33,7 @@
 ;; Entry points:
 ;;
 ;;   M-x shepherd-new                ask where to start a session
+;;   M-x shepherd-new-with-harness   choose an agent for one session
 ;;   M-x shepherd-new-other-window   start one beside the current window
 ;;   M-x shepherd-new-in-project     start in the current project without asking
 ;;   M-x shepherd-switch             move between sessions, live or stored
@@ -516,7 +517,7 @@ FALLBACK-ID identifies the corresponding omp option if it lacks a category."
   (let* ((option (shepherd-config-option-for-category session category fallback-id))
          (value (plist-get option :current)))
     (cond
-     ((shepherd-session-agent-command session)
+     ((not (shepherd--omp-p (shepherd-session-agent-command session)))
       (or (cdr (assoc value (plist-get option :options)))
           (and (stringp value) value)))
      ((and (stringp value) (not (equal value omp-default))) value))))
@@ -710,7 +711,7 @@ relying on `project-current' to route through it."
      ((project-current) (project-root (project-current)))
      (t (expand-file-name default-directory)))))
 
-(cl-defun shepherd-live-session-for (session-id &optional (agent-command shepherd-agent-command))
+(cl-defun shepherd-live-session-for (session-id &optional (agent-command (shepherd--configured-command)))
   "Return the live session with SESSION-ID for AGENT-COMMAND, or nil.
 Without AGENT-COMMAND, use the configured agent.  Explicit nil means omp."
   (and session-id
@@ -738,18 +739,27 @@ user is not already looking."
       (read-directory-name "Start session in: " root))))
 
 ;;;###autoload
-(defun shepherd-new (&optional directory display)
+(defun shepherd-new (&optional directory display harness)
   "Start an agent session in DIRECTORY, asking for one when called interactively.
 The prompt starts at the current project root, so the common case of
 starting in the project being edited is a single RET.  The transcript
 replaces the selected window unless DISPLAY asks for another one, as
-`shepherd-new-other-window' does."
-  (interactive (list (shepherd--read-directory)))
+`shepherd-new-other-window' does.  With a prefix, choose HARNESS too."
+  (interactive (list (shepherd--read-directory) nil (and current-prefix-arg (shepherd--read-harness))))
   (let* ((root (file-name-as-directory
                 (expand-file-name (or directory (shepherd-project-root)))))
-         (session (shepherd-start root)))
+         (session (if harness
+                      (shepherd--with-agent-command (shepherd-harness-command harness)
+                        (shepherd-start root))
+                    (shepherd-start root))))
     (message "Starting an agent in %s…" root)
     (shepherd-transcript-open session display)))
+
+;;;###autoload
+(defun shepherd-new-with-harness (harness &optional directory)
+  "Start HARNESS in DIRECTORY without changing the project or global default."
+  (interactive (list (shepherd--read-harness) (shepherd--read-directory)))
+  (shepherd-new directory nil harness))
 
 ;;;###autoload
 (defun shepherd-new-other-window (&optional directory)
@@ -827,11 +837,11 @@ Include all live sessions and the configured agent's stored sessions."
     (sort entries (lambda (a b) (> (plist-get a :sort) (plist-get b :sort))))))
 
 (defun shepherd--agent-profile-label (command)
-  "Label a custom COMMAND without displaying its arguments or full path."
-  (when command
-    (format "%s [%s]"
-            (truncate-string-to-width (file-name-nondirectory (car command)) 18 nil nil "…")
-            (substring (shepherd--name-scope command) 0 8))))
+  "Label COMMAND without displaying custom arguments or full paths."
+  (let ((name (shepherd-harness-name command)))
+    (if (cl-find command shepherd--harnesses :key #'cddr :test #'equal) name
+      (format "%s [%s]" (truncate-string-to-width name 18 nil nil "…")
+              (substring (shepherd--name-scope command) 0 8)))))
 
 (defun shepherd--read-session-choice ()
   "Prompt for one of the known sessions and return its candidate entry."
@@ -870,7 +880,7 @@ DISPLAY is forwarded to `shepherd-transcript-open'."
         (command (plist-get recorded :agent-command)))
     (if-let* ((live (shepherd-live-session-for id command)))
         (shepherd-transcript-open live display)
-      (let ((session (let ((shepherd-agent-command command))
+      (let ((session (shepherd--with-agent-command command
                        (shepherd-start (plist-get recorded :cwd) nil id)))
             (title (plist-get recorded :agent-title))
             (label (plist-get recorded :title)))
@@ -1084,9 +1094,9 @@ Single-key actions operate on session rows; headings fold with RET or TAB."
 (defun shepherd-list--history-status ()
   "Return the history loading or failure indicator for this list."
   (cond
-   ((gethash shepherd-agent-command shepherd--recorded-refreshes)
+   ((gethash (shepherd--configured-command) shepherd--recorded-refreshes)
     (propertize " Loading history… " 'face 'shadow))
-   ((when-let* ((failure (gethash shepherd-agent-command shepherd--recorded-refresh-errors)))
+   ((when-let* ((failure (gethash (shepherd--configured-command) shepherd--recorded-refresh-errors)))
       (propertize (concat " History refresh failed: " failure " (g retries) ") 'face 'warning)))))
 
 (define-derived-mode shepherd-list-mode magit-section-mode "shepherd-sessions"
@@ -1275,7 +1285,7 @@ also run inside process filters."
   "Return propertized display columns for live or stored ENTRY.
 The fourth column holds a live model or a stored update date.  Runtime is
 part of a live status only while `shepherd--timer-label' supplies it.
-PROFILE is the custom agent's display label, or nil for omp."
+PROFILE identifies the harness that owns the row."
   (let* ((live (eq (car entry) 'live))
          (data (cdr entry))
          (timer (and live (shepherd--timer-label data)))
@@ -1328,11 +1338,10 @@ no space."
     (dolist (group groups)
       (dolist (entry (cdr group))
         (let* ((command (shepherd--entry-agent-command entry))
-               (profile (when command
-                          (or (cdr (assoc command profiles))
-                              (let ((label (shepherd--agent-profile-label command)))
-                                (push (cons command label) profiles)
-                                label))))
+               (profile (or (cdr (assoc command profiles))
+                            (let ((label (shepherd--agent-profile-label command)))
+                              (push (cons command label) profiles)
+                              label)))
                (columns (shepherd-list--row-columns entry profile)))
           (puthash entry columns rows)
           (cl-loop for column in columns
@@ -1533,22 +1542,26 @@ sibling session."
     (shepherd-list--refresh)))
 
 ;;;###autoload
-(defun shepherd-list ()
-  "Show live and cached sessions, then refresh stale history in the background."
-  (interactive)
+(defun shepherd-list (&optional harness)
+  "Show live sessions and refresh stored history for HARNESS.
+With a prefix, select a harness for this list instead of the default."
+  (interactive (list (and current-prefix-arg (shepherd--read-harness))))
   (let ((buffer (get-buffer-create shepherd-list-buffer-name))
         (source (current-buffer))
-        (local-agent (local-variable-p 'shepherd-agent-command))
-        (command shepherd-agent-command))
+        (local-agent (or harness (local-variable-p 'shepherd-agent-command)
+                         (local-variable-p 'shepherd-default-harness)))
+        (command (unless harness shepherd-agent-command))
+        (selected (or harness shepherd-default-harness)))
     (with-current-buffer buffer
       (unless (derived-mode-p 'shepherd-list-mode)
         (shepherd-list-mode))
       ;; Only explicitly local settings should outlive this invocation.  A
       ;; global list keeps following changes to the default on later redraws.
-      (unless (eq source buffer)
+      (when (or harness (not (eq source buffer)))
         (if local-agent
-            (setq-local shepherd-agent-command command)
-          (kill-local-variable 'shepherd-agent-command))))
+            (setq-local shepherd-agent-command command shepherd-default-harness selected)
+          (kill-local-variable 'shepherd-agent-command)
+          (kill-local-variable 'shepherd-default-harness))))
     (pop-to-buffer buffer)
     (shepherd-list--refresh)
     (shepherd--refresh-recorded)))
@@ -1558,7 +1571,7 @@ sibling session."
   (when-let* ((buffer (shepherd-list-buffer)))
     (with-current-buffer buffer
       (when (and (derived-mode-p 'shepherd-list-mode)
-                 (equal command shepherd-agent-command))
+                 (equal command (shepherd--configured-command)))
         (when success (shepherd-list--redraw-if-visible))
         (force-mode-line-update)))))
 
@@ -1841,22 +1854,34 @@ Use FALLBACK-ID for omp and call CALLBACK when the new value is confirmed."
               (shepherd-session-label s)
               (or (shepherd--config-display-value s "mode" "mode" nil) "?")))))
 
+;;;###autoload
+(defun shepherd-configure-session ()
+  "Choose any supported setting advertised by the current agent."
+  (interactive)
+  (let* ((session (shepherd--current-session))
+         (options (cl-loop for option in (shepherd-session-config-options session)
+                           for id = (plist-get option :id)
+                           when (plist-get option :options)
+                           collect (cons (format "%s (%s)" (or (plist-get option :name) id) id) option))))
+    (unless options (user-error "No settings advertised by this session"))
+    (let* ((key (completing-read "Setting: " options nil t))
+           (option (cdr (assoc key options)))
+           (value (shepherd--read-option option (concat key ": "))))
+      (shepherd-set-config-option session (plist-get option :id) value))))
+
 (defun shepherd--approval-choices ()
   "Return the approval mode names, in escalating order."
   '("always-ask" "always-ask-cached" "write" "yolo"))
 
 (defun shepherd-approval-label (session)
-  "Return a short label for SESSION's approval mode.
-Only a mode that still asks is labelled: `yolo' is the default and printing
-it in every row and mode line would say nothing."
-  (unless (shepherd-session-agent-command session)
-    (when-let* ((approval (shepherd-session-approval session)))
-      (unless (eq approval 'yolo)
-        (symbol-name approval)))))
+  "Return the explicit CLI approval policy for SESSION, if any."
+  (when-let* (((shepherd--omp-p (shepherd-session-agent-command session)))
+              (approval (shepherd-session-approval session)))
+    (symbol-name approval)))
 
 (defun shepherd-switch-approval-default (session)
   "Prompt for and apply a new approval mode on SESSION."
-  (when (shepherd-session-agent-command session)
+  (unless (shepherd--omp-p (shepherd-session-agent-command session))
     (user-error "Changing the approval preset is only supported for the built-in omp agent"))
   (unless (memq (shepherd-session-status session) '(idle error))
     (user-error "Cannot change approval while the session is busy"))

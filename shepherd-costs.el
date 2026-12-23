@@ -351,7 +351,7 @@ session files.  It is returned only when those three add up to the aggregate the
 agent reported over ACP, because a split beside a total it does not explain
 misdirects worse than showing no split at all."
   (let ((stated (shepherd-session-cost session)))
-    (when (and (not (shepherd-session-agent-command session))
+    (when (and (shepherd--omp-p (shepherd-session-agent-command session))
                (member (shepherd-session-cost-currency session) '(nil "USD"))
                (numberp stated) (> stated 0))
       (let* ((root (shepherd-costs--sessions-root))
@@ -400,7 +400,7 @@ advisor reads as a plain agent figure instead of a row of zeroes."
   "Format SESSION's aggregate ACP cost in the agent's reported currency."
   (when-let* ((amount (shepherd-session-cost session)))
     (let ((currency (or (shepherd-session-cost-currency session)
-                        (unless (shepherd-session-agent-command session) "USD"))))
+                        (when (shepherd--omp-p (shepherd-session-agent-command session)) "USD"))))
       (string-join (delq nil (list (shepherd-costs--format-amount amount) currency)) " "))))
 
 (defun shepherd-costs-label (session)

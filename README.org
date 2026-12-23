@@ -3,10 +3,11 @@
 
 *Coding agents in Emacs, from the first question to the last diff.*
 
-[[#features][Features]] · [[#get-started][Get started]] · [[#keys][Key bindings]] · [[#settings][Settings]] · [[#extensions][Hooks]]
+[[#features][Features]] · [[#get-started][Get started]] · [[#harnesses][Harnesses]] · [[#keys][Key bindings]] · [[#settings][Settings]] · [[#extensions][Hooks]]
 
-Shepherd speaks [[https://agentclientprotocol.com/][ACP]] over stdio. It defaults to [[https://github.com/can1357/oh-my-pi][oh-my-pi]] (=omp=), but you can
-bring another ACP agent. Emacs owns the processes, so closing a chat buffer
+Work with Claude Code, Codex, OpenCode, GitHub Copilot CLI, Pi and
+oh-my-pi in the same Emacs. Shepherd speaks [[https://agentclientprotocol.com/][ACP]] over stdio, so you can
+bring another agent too. Emacs owns the processes: closing a chat buffer
 doesn't interrupt the work.
 
 * Features
@@ -41,9 +42,10 @@ detail. Your draft is there when you come back. Send it with =C-c C-c=.
 
 ** 03 · Follow several projects at once
 
-=M-x shepherd-list= groups sessions by date. See which agent is working,
-how long it's been running, what it cost and which replies you haven't read.
-Use =M-x shepherd-switch= to jump between live conversations and saved ones.
+=M-x shepherd-list= shows live sessions across harnesses alongside the
+selected harness's history. See who's working, how long it's been running,
+what it cost when reported and which replies you haven't read. Use
+=M-x shepherd-switch= to jump between live conversations and saved ones.
 
 ** 04 · Read the answer first
 
@@ -82,27 +84,51 @@ clone this repository, then add this to your init file:
 #+begin_src emacs-lisp
 (add-to-list 'load-path "/path/to/shepherd.el")
 (require 'shepherd)
+(setq shepherd-default-harness 'claude-code) ; choose one below
 
 ;; Optional global bindings
 (keymap-global-set "C-c a" #'shepherd-ask)
 (keymap-global-set "C-c s" #'shepherd-switch)
 #+end_src
 
-*Before starting a session:* the default omp setup auto-approves tools
-(=yolo=) and gives the agent access to evaluate Lisp in your Emacs.
-Use it only with trusted agents and projects. To ask before shell commands
-and disable the editor bridge, set:
-
-#+begin_src emacs-lisp
-(setq shepherd-approval-mode 'write
-      shepherd-emacs-access nil)
-#+end_src
-
-This still allows file writes. Neither setting sandboxes the agent.
+Install the command for your harness and sign in with that tool first.
+Emacs must be able to find the command on =exec-path= and the agent's
+dependencies on =PATH=. If you use mise, make its shims available on both.
 
 Run =M-x shepherd-new-in-project= and press =C-c C-c= to send your first
 prompt. Project lookup uses Projectile, then project.el, then the current
 directory. Use =M-x shepherd-new= to choose a different directory.
+
+* Choose a harness
+:PROPERTIES:
+:CUSTOM_ID: harnesses
+:END:
+
+=M-x shepherd-new-with-harness= picks an agent for one conversation.
+Use =C-u M-x shepherd-list= to browse another harness's history. Switching
+defaults doesn't change running sessions or redirect saved conversations.
+
+| Harness and setup | Setting | Launch command | List history | Reconnect without replay | ACP delete |
+|-------------------+---------+----------------+--------------+--------------------------+------------|
+| [[https://github.com/zed-industries/claude-agent-acp][Claude Code adapter]] | =claude-code= | =claude-agent-acp= | Yes | Yes | Yes |
+| [[https://github.com/agentclientprotocol/codex-acp][Codex adapter]] | =codex= | =codex-acp= | Yes | Yes | Yes |
+| [[https://opencode.ai/docs/cli/acp/][OpenCode]] | =opencode= | =opencode acp= | Yes | Yes | Yes |
+| [[https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server][GitHub Copilot CLI]] | =copilot= | =copilot --acp --stdio= | Yes | No | No |
+| [[https://github.com/svkozak/pi-acp][Pi and its adapter]] | =pi= | =pi-acp= (also needs =pi=) | Yes | No | Yes |
+| [[https://github.com/can1357/oh-my-pi][oh-my-pi]] | =omp= (default) | =omp acp= | Yes | Yes | Native deletion |
+
+The table reflects advertised ACP v1 capabilities. A harness can reopen a
+stored chat with history even if it can't reconnect a live one without
+replaying messages. Model, effort and mode choices come from the agent;
+use =M-x shepherd-configure-session= for additional controls such as speed.
+Review needs an agent that reports edit snapshots.
+
+*Permissions:* Shepherd asks before granting ACP permission requests.
+Agents can act without asking according to their own settings. The built-in
+omp launcher defaults to =write= (allow edits, ask before shell commands),
+formerly =yolo=. It also gives omp access to evaluate Lisp in this Emacs.
+Set =(setq shepherd-emacs-access nil)= to disable that bridge. Neither
+setting sandboxes an agent.
 
 * Key bindings
 :PROPERTIES:
@@ -159,7 +185,10 @@ Use =M-x customize-group RET shepherd= or inspect a variable with =C-h v=.
 
 | Variable                    | What it controls                          |
 |-----------------------------+-------------------------------------------|
-| shepherd-agent-command      | Agent argv; nil selects built-in omp       |
+| shepherd-default-harness    | Harness for new chats and stored history  |
+| shepherd-agent-command      | Custom argv overriding the named harness  |
+| shepherd-inline-model       | Model ID, auto (@smol for omp), or nil    |
+| shepherd-approval-mode      | CLI approval policy for omp               |
 | shepherd-executable         | Path to omp if it isn't on exec-path      |
 | shepherd-extra-arguments    | Extra omp CLI arguments                   |
 | shepherd-permission-action  | Ask, approve once or cancel ACP requests  |
@@ -168,7 +197,13 @@ Use =M-x customize-group RET shepherd= or inspect a variable with =C-h v=.
 | shepherd-finish-sound       | Audible notifications                     |
 | shepherd-diff-reuse-buffer  | Reuse one buffer for edit snapshots        |
 
-For example, to use Gemini CLI instead of omp:
+To choose a harness for a project, put this in its =.dir-locals.el=:
+
+#+begin_src emacs-lisp
+((nil . ((shepherd-default-harness . opencode))))
+#+end_src
+
+For an unlisted ACP agent, specify its command instead:
 
 #+begin_src emacs-lisp
 (setq shepherd-agent-command '("gemini" "--acp"))

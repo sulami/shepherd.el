@@ -182,7 +182,7 @@ A new preview replaces the previous one without stopping its session."
     (unless full
       (setf (shepherd-session-pending-model session)
             (if (eq shepherd-inline-model 'auto)
-                (unless (shepherd-session-agent-command session) "@smol")
+                (when (shepherd--omp-p (shepherd-session-agent-command session)) "@smol")
               shepherd-inline-model))
       (when (eq (shepherd-session-status session) 'idle)
         (shepherd--apply-pending-model session)))

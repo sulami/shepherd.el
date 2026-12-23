@@ -7,6 +7,7 @@
 (require 'shepherd-question-tests)
 (require 'shepherd-compose-tests)
 (require 'shepherd-context-tests)
+(require 'shepherd-harness-tests)
 (require 'shepherd-hooks-tests)
 (require 'shepherd-inline-tests)
 (require 'shepherd-review-tests)
@@ -7154,7 +7155,7 @@ command splits, so a new chat does not leave the previous buffer beside it."
                        (should (cl-some (lambda (text)
                                           (string-match-p "external-agent \\[[[:xdigit:]]\\{8\\}\\]" text))
                                         annotations))
-                       (nth (cl-position "  idle" annotations :test #'equal) choices))))))
+                       (nth (cl-position "  idle · omp" annotations :test #'equal) choices))))))
         (should (eq (call-interactively #'shepherd-switch) omp))))))
 
 (ert-deftest shepherd-ui-stored-row-opens-original-agent ()
