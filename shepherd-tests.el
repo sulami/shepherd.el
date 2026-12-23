@@ -4787,6 +4787,17 @@ titled after the scaffolding sentence."
                            (shepherd--view-start second-drawer)))
                 (should-not (string-match-p "\\[queued\\]" (buffer-string)))))))))))
 
+(ert-deftest shepherd-buffer-context-replay-after-idless-header-prefix ()
+  (dolist (prefix '("<" "<!--"))
+    (shepherd-tests--with-acp-agent
+      (let ((wire (shepherd--prompt-wire-text "Review" '(("notes" . "private snapshot")))))
+        (dolist (part (list prefix wire))
+          (shepherd--apply-user-message session `((content . ((type . "text") (text . ,part))))))
+        (let ((texts (mapcar #'shepherd-block-text (shepherd-session-blocks session))))
+          (should (member prefix texts))
+          (should (member "Review" texts))
+          (should-not (seq-some (lambda (text) (and text (string-search "private snapshot" text))) texts)))))))
+
 (ert-deftest shepherd-buffer-context-queues-snapshots-and-replays-as-one-prompt ()
   (shepherd-tests--with-acp-agent
     (let ((source (generate-new-buffer "context.el"))

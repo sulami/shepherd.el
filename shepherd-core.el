@@ -1216,7 +1216,12 @@ replacement.  Status-only updates must leave the previous parts intact."
       (shepherd--flush-replayed-prompt session)
       (shepherd--append-image session part))
      ((and (stringp part) (not (string-empty-p part)))
-      (when (and pending (not (equal id (shepherd--replayed-prompt-id pending))))
+      (when (and pending
+                 (or (not (equal id (shepherd--replayed-prompt-id pending)))
+                     ;; A second opening delimiter cannot continue a header.
+                     (and (not id)
+                          (eq (shepherd--replayed-prompt-frame pending) 'header)
+                          (shepherd--context-header-prefix-p part))))
         (shepherd--flush-replayed-prompt session)
         (setq pending nil))
       (let ((header (and (not pending) (shepherd--context-header-prefix-p part) 'header)))
@@ -2960,8 +2965,8 @@ agent's latest title.  A null update only clears a title from the agent."
   (let ((title (shepherd--usable-agent-title title))
         (source (shepherd-session-title-source session))
         (old (shepherd-session-title session)))
-    (setf (shepherd-session-agent-title session) title)
     (shepherd--record-agent-title-update session title)
+    (setf (shepherd-session-agent-title session) title)
     (when-let* ((entry (shepherd--recorded-find-session session)))
       (setf (plist-get entry :agent-title) title
             (plist-get entry :title)
